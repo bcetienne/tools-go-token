@@ -3,7 +3,7 @@ package lib
 import (
 	"testing"
 
-	"github.com/bcetienne/tools-go-token/v4/lib"
+	"github.com/bcetienne/tools-go-token/v5/lib"
 	"golang.org/x/crypto/bcrypt"
 )
 

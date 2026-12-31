@@ -1,191 +1,164 @@
 package service
 
 import (
-	"errors"
-
-	"github.com/bcetienne/tools-go-token/v4/lib"
-	modelAuth "github.com/bcetienne/tools-go-token/v4/model/auth"
-
-	"log"
+	"strings"
 	"testing"
 	"time"
 
-	"github.com/bcetienne/tools-go-token/v4/service"
+	"github.com/bcetienne/tools-go-token/v5/lib"
+	modelAuth "github.com/bcetienne/tools-go-token/v5/model/auth"
+	"github.com/bcetienne/tools-go-token/v5/service"
 	"github.com/golang-jwt/jwt/v5"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
-func Test_Auth_AccessToken_CreateAccessToken_TableDriven(t *testing.T) {
-	tests := []struct {
-		testName      string
-		expectSuccess bool
-		jwtExpiry     string
-	}{
-		{
-			testName:      "Success",
-			expectSuccess: true,
-			jwtExpiry:     "12h",
-		},
-		{
-			testName:      "Fail - No duration",
-			expectSuccess: false,
-			jwtExpiry:     "",
-		},
-		{
-			testName:      "Fail - Negative duration",
-			expectSuccess: false,
-			jwtExpiry:     "-12h",
-		},
-	}
+var testUser = modelAuth.NewUser("user-1", "user@example.com")
 
-	user := modelAuth.User{
-		ID:    "1",
-		Email: "user@mail.com",
+func newAccessService(t *testing.T, change func(*lib.Config)) *service.AccessTokenService {
+	t.Helper()
+	config := testConfig()
+	if change != nil {
+		change(&config)
 	}
-	config := lib.Config{
-		Issuer:    "test_auth.com",
-		JWTSecret: "rand0mString_",
-	}
+	s, err := service.NewAccessTokenService(config)
+	require.NoError(t, err)
+	return s
+}
 
-	for _, tt := range tests {
-		t.Run(tt.testName, func(t *testing.T) {
-			config.JWTExpiry = tt.jwtExpiry
-			accessTokenService := service.NewAccessTokenService(&config)
-			at, err := accessTokenService.CreateAccessToken(&user)
-			if err != nil {
-				if tt.expectSuccess {
-					t.Fatalf("The test expect no error, got : %v", err)
-				}
-			}
-			if len(at) != 312 && tt.expectSuccess {
-				t.Fatalf("The token should have a length of 312, got %d", len(at))
-			}
+func TestNewAccessTokenServiceInvalidConfig(t *testing.T) {
+	for name, change := range map[string]func(*lib.Config){
+		"no issuer":    func(c *lib.Config) { c.Issuer = "" },
+		"short secret": func(c *lib.Config) { c.JWTSecret = strings.Repeat("s", lib.MinJWTSecretLength-1) },
+		"no ttl":       func(c *lib.Config) { c.AccessTokenTTL = 0 },
+		"negative ttl": func(c *lib.Config) { c.AccessTokenTTL = -time.Second },
+	} {
+		t.Run(name, func(t *testing.T) {
+			config := testConfig()
+			change(&config)
+			_, err := service.NewAccessTokenService(config)
+			require.Error(t, err)
 		})
 	}
 }
 
-func Test_Auth_AccessToken_VerifyAccessToken_TableDriven(t *testing.T) {
-	tests := []struct {
-		testName      string
-		token         string
-		expectSuccess bool
-	}{
-		{
-			testName:      "Success",
-			token:         "",
-			expectSuccess: true,
-		},
-		{
-			testName:      "Fail - Bad token",
-			token:         "bad_token",
-			expectSuccess: false,
-		},
+func TestAccessToken(t *testing.T) {
+	s := newAccessService(t, nil)
+	token, err := s.CreateAccessToken(testUser)
+	require.NoError(t, err)
+
+	claim, err := s.VerifyAccessToken(token)
+	require.NoError(t, err)
+	assert.Equal(t, "user-1", claim.Subject)
+	assert.Equal(t, "user@example.com", claim.Email)
+	assert.Equal(t, "tests", claim.Issuer)
+	assert.NotEmpty(t, claim.ID)
+	assert.Empty(t, claim.Audience)
+	assert.WithinDuration(t, time.Now().Add(15*time.Minute), claim.ExpiresAt.Time, 5*time.Second)
+
+	for _, user := range []*modelAuth.User{nil, modelAuth.NewUser("", "user@example.com")} {
+		_, err := s.CreateAccessToken(user)
+		require.ErrorIs(t, err, service.ErrInvalidUserID)
 	}
+}
 
-	user := modelAuth.User{
-		ID:    "2",
-		Email: "miss@mail.com",
-	}
-	config := lib.Config{
-		Issuer:    "test_auth.com",
-		JWTSecret: "secureStr1ng_",
-		JWTExpiry: "12h",
-	}
+func TestAccessTokenOptions(t *testing.T) {
+	s := newAccessService(t, func(c *lib.Config) { c.Audience = "mcp" })
+	token, err := s.CreateAccessToken(testUser,
+		service.WithScope("stats:read decks:read"),
+		service.WithClientID("claude"),
+		// Kept apart: it cannot replace the subject.
+		service.WithExtra(map[string]any{"sub": "admin", "league": "l-1"}),
+	)
+	require.NoError(t, err)
 
-	for _, tt := range tests {
-		t.Run(tt.testName, func(t *testing.T) {
-			accessTokenService := service.NewAccessTokenService(&config)
-			token, err := accessTokenService.CreateAccessToken(&user)
-			if err != nil {
-				t.Fatalf("The test expect no error on access token creation, got : %v", err)
-			}
-			if len(tt.token) == 0 {
-				tt.token = token
-			}
+	claim, err := s.VerifyAccessToken(token)
+	require.NoError(t, err)
+	assert.Equal(t, jwt.ClaimStrings{"mcp"}, claim.Audience)
+	assert.Equal(t, "claude", claim.ClientID)
+	assert.Equal(t, "user-1", claim.Subject)
+	assert.Equal(t, map[string]any{"sub": "admin", "league": "l-1"}, claim.Extra)
+	assert.True(t, claim.HasScope("stats:read"))
+	assert.True(t, claim.HasScope("decks:read"))
+	assert.False(t, claim.HasScope("stats"))
+	assert.False(t, claim.HasScope(""))
+}
 
-			verified, err := accessTokenService.VerifyAccessToken(token)
+func TestAccessTokenOfAnotherService(t *testing.T) {
+	session := newAccessService(t, nil)
+	for name, other := range map[string]*service.AccessTokenService{
+		"audience": newAccessService(t, func(c *lib.Config) { c.Audience = "mcp" }),
+		"issuer":   newAccessService(t, func(c *lib.Config) { c.Issuer = "other" }),
+		"secret":   newAccessService(t, func(c *lib.Config) { c.JWTSecret = strings.Repeat("x", 32) }),
+	} {
+		t.Run(name, func(t *testing.T) {
+			token, err := other.CreateAccessToken(testUser)
+			require.NoError(t, err)
+			_, err = session.VerifyAccessToken(token)
+			require.ErrorIs(t, err, service.ErrInvalidToken)
 
-			if tt.expectSuccess {
-				if err != nil {
-					t.Fatalf("The test expect no error, got : %v", err)
-				}
-				if verified.Subject != user.ID {
-					t.Fatalf("The user ID does not match. Expected %s, got %s", user.ID, verified.Subject)
-				}
-				if verified.Email != user.Email {
-					t.Fatalf("The email does not match. Expected %s, got %s", user.Email, verified.Email)
-				}
-				if verified.Issuer != config.Issuer {
-					t.Fatalf("The issuer does not match. Expected %s, got %s", config.Issuer, verified.Issuer)
-				}
-			}
+			token, err = session.CreateAccessToken(testUser)
+			require.NoError(t, err)
+			_, err = other.VerifyAccessToken(token)
+			require.ErrorIs(t, err, service.ErrInvalidToken)
 		})
 	}
 }
 
-func Test_Auth_AccessToken_VerifyAccessToken_Expired(t *testing.T) {
-	// This should be a "Success" either with an "error" because, the claim should not be NIL.
-	// But it should be with a specific error when the token is expired.
-	t.Run("Success - Expired token", func(t *testing.T) {
-		user := modelAuth.User{
-			ID:    "3",
-			Email: "mister@mail.com",
-		}
-		config := lib.Config{
-			Issuer:    "test_auth.com",
-			JWTSecret: "pass0rdHidden_",
-			JWTExpiry: "1s",
-		}
-		accessTokenService := service.NewAccessTokenService(&config)
-		token, err := accessTokenService.CreateAccessToken(&user)
-		if err != nil {
-			t.Fatalf("The test expect no error on access token creation, got : %v", err)
-		}
+func TestVerifyAccessTokenRefused(t *testing.T) {
+	s := newAccessService(t, nil)
+	secret := []byte(testConfig().JWTSecret)
+	past := jwt.NewNumericDate(time.Now().Add(-time.Hour))
+	future := jwt.NewNumericDate(time.Now().Add(time.Hour))
 
-		// Do not go under 5 seconds. The leeway authorize an expired token for 5 seconds after the expiration time
-		log.Printf("Sleeping test for 7 seconds...")
-		time.Sleep(7 * time.Second)
+	tests := map[string]struct {
+		method  jwt.SigningMethod
+		key     any
+		change  func(*modelAuth.Claim)
+		expired bool
+	}{
+		"expired":                  {change: func(c *modelAuth.Claim) { c.ExpiresAt = past }, expired: true},
+		"expired and wrong issuer": {change: func(c *modelAuth.Claim) { c.ExpiresAt, c.Issuer = past, "other" }},
+		"expired and wrong type":   {change: func(c *modelAuth.Claim) { c.ExpiresAt, c.KeyType = past, "refresh" }},
+		"expired with an audience": {change: func(c *modelAuth.Claim) { c.ExpiresAt, c.Audience = past, jwt.ClaimStrings{"mcp"} }},
+		"no expiry":                {change: func(c *modelAuth.Claim) { c.ExpiresAt = nil }},
+		"not valid yet":            {change: func(c *modelAuth.Claim) { c.NotBefore = future }},
+		"issued in the future":     {change: func(c *modelAuth.Claim) { c.IssuedAt = future }},
+		"no type":                  {change: func(c *modelAuth.Claim) { c.KeyType = "" }},
+		"no subject":               {change: func(c *modelAuth.Claim) { c.Subject = "" }},
+		"other algorithm":          {method: jwt.SigningMethodHS512},
+		"no signature":             {method: jwt.SigningMethodNone, key: jwt.UnsafeAllowNoneSignatureType},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			claim := modelAuth.Claim{KeyType: modelAuth.KeyTypeAccess, RegisteredClaims: jwt.RegisteredClaims{
+				Issuer: "tests", Subject: "user-1", ExpiresAt: future,
+			}}
+			if tt.change != nil {
+				tt.change(&claim)
+			}
+			if tt.method == nil {
+				tt.method = jwt.SigningMethodHS256
+			}
+			if tt.key == nil {
+				tt.key = secret
+			}
+			token, err := jwt.NewWithClaims(tt.method, claim).SignedString(tt.key)
+			require.NoError(t, err)
 
-		verified, err := accessTokenService.VerifyAccessToken(token)
-		if err == nil {
-			t.Fatal("The error should not be nil")
-		}
-		if !errors.Is(err, jwt.ErrTokenExpired) {
-			t.Fatal("The error type should be a JWT Token Expired error")
-		}
-		if verified == nil {
-			t.Fatal("The claim should not be NIL")
-		}
-	})
-}
+			got, err := s.VerifyAccessToken(token)
+			require.ErrorIs(t, err, service.ErrInvalidToken)
+			assert.Nil(t, got)
+			if tt.expired {
+				assert.ErrorIs(t, err, jwt.ErrTokenExpired)
+			} else {
+				assert.NotErrorIs(t, err, jwt.ErrTokenExpired)
+			}
+		})
+	}
 
-func Test_Auth_AccessToken_VerifyAccessToken_TwoDifferentTokens(t *testing.T) {
-	t.Run("Success - Two different tokens", func(t *testing.T) {
-		user := modelAuth.User{
-			ID:    "550e8400-e29b-41d4-a716-446655440000",
-			Email: "mister@mail.com",
-		}
-		secondUser := modelAuth.User{
-			ID:    "4",
-			Email: "lady@mail.com",
-		}
-		config := lib.Config{
-			Issuer:    "test_auth.com",
-			JWTSecret: "super_Str0ngStr1ng_",
-			JWTExpiry: "4h",
-		}
-		accessTokenService := service.NewAccessTokenService(&config)
-		token, err := accessTokenService.CreateAccessToken(&user)
-		if err != nil {
-			t.Fatalf("The test expect no error on access token creation, got : %v", err)
-		}
-
-		secondToken, err := accessTokenService.CreateAccessToken(&secondUser)
-		if err != nil {
-			t.Fatalf("The test expect no error on access token creation, got : %v", err)
-		}
-
-		if token == secondToken {
-			t.Fatalf("Two users should not have the same token !")
-		}
-	})
+	for _, token := range []string{"", "a.b.c", "not a token"} {
+		_, err := s.VerifyAccessToken(token)
+		require.ErrorIs(t, err, service.ErrInvalidToken)
+	}
 }

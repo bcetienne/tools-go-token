@@ -1,4 +1,4 @@
-module github.com/bcetienne/tools-go-token/v4
+module github.com/bcetienne/tools-go-token/v5
 
 go 1.26.0
 

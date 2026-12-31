@@ -1,367 +1,242 @@
 package service
 
 import (
-	"context"
+	"strings"
 	"testing"
 	"time"
 
-	"github.com/bcetienne/tools-go-token/v4/lib"
-	"github.com/bcetienne/tools-go-token/v4/service"
-
+	"github.com/bcetienne/tools-go-token/v5/lib"
+	"github.com/bcetienne/tools-go-token/v5/service"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-func setupService(t *testing.T) *service.RefreshTokenService {
-	rts, err := service.NewRefreshTokenService(t.Context(), redisDB, config)
+func newRefreshService(t *testing.T, change func(*lib.Config)) *service.RefreshTokenService {
+	t.Helper()
+	require.NoError(t, redisDB.FlushDB(t.Context()).Err())
+	config := testConfig()
+	if change != nil {
+		change(&config)
+	}
+	s, err := service.NewRefreshTokenService(redisDB, config)
+	require.NoError(t, err)
+	return s
+}
+
+func createRefresh(t *testing.T, s *service.RefreshTokenService, userID string) string {
+	t.Helper()
+	token, err := s.CreateRefreshToken(t.Context(), userID)
+	require.NoError(t, err)
+	return token
+}
+
+func assertRefresh(t *testing.T, s *service.RefreshTokenService, userID, token string, valid bool) {
+	t.Helper()
+	_, err := s.VerifyRefreshToken(t.Context(), userID, token)
+	if valid {
+		assert.NoError(t, err)
+	} else {
+		assert.ErrorIs(t, err, service.ErrInvalidToken)
+	}
+}
+
+func TestNewRefreshTokenServiceInvalidConfig(t *testing.T) {
+	_, err := service.NewRefreshTokenService(nil, testConfig())
+	require.Error(t, err)
+	_, err = service.NewRefreshTokenService(redisDB, lib.Config{})
+	require.Error(t, err)
+}
+
+func TestRefreshToken(t *testing.T) {
+	s := newRefreshService(t, nil)
+	first, second := createRefresh(t, s, "1"), createRefresh(t, s, "1")
+	assert.Len(t, first, 255)
+	assert.NotEqual(t, first, second)
+
+	got, err := s.VerifyRefreshToken(t.Context(), "1", first)
+	require.NoError(t, err)
+	assert.Empty(t, got.Data)
+	assert.WithinDuration(t, time.Now().Add(24*time.Hour), got.ExpiresAt, 5*time.Second)
+
+	assertRefresh(t, s, "1", first, true) // verified, not consumed
+	assertRefresh(t, s, "1", second, true)
+	assertRefresh(t, s, "2", first, false)
+	for _, token := range []string{"", "unknown", first + "x"} {
+		assertRefresh(t, s, "1", token, false)
+	}
+}
+
+func TestRefreshTokenNotInRedis(t *testing.T) {
+	s := newRefreshService(t, nil)
+	token := createRefresh(t, s, "1")
+	dump := dumpRedis(t)
+	assert.NotContains(t, dump, token)
+
+	// What Redis has is not a token.
+	list, err := s.ListRefreshTokens(t.Context(), "1")
+	require.NoError(t, err)
+	require.Len(t, list, 1)
+	assert.Contains(t, dump, list[0].ID)
+	assertRefresh(t, s, "1", list[0].ID, false)
+}
+
+func TestRefreshTokenExpires(t *testing.T) {
+	s := newRefreshService(t, func(c *lib.Config) { c.RefreshTokenTTL = 50 * time.Millisecond })
+	token := createRefresh(t, s, "1")
+	time.Sleep(100 * time.Millisecond)
+	assertRefresh(t, s, "1", token, false)
+}
+
+func TestConsumeRefreshToken(t *testing.T) {
+	s := newRefreshService(t, nil)
+	token, err := s.CreateRefreshTokenWithData(t.Context(), "1", []byte(`{"scope":"stats:read"}`))
+	require.NoError(t, err)
+	other := createRefresh(t, s, "1")
+
+	_, err = s.ConsumeRefreshToken(t.Context(), "2", token)
+	require.ErrorIs(t, err, service.ErrInvalidToken)
+
+	got, err := s.ConsumeRefreshToken(t.Context(), "1", token)
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"scope":"stats:read"}`, string(got.Data))
+
+	_, err = s.ConsumeRefreshToken(t.Context(), "1", token)
+	require.ErrorIs(t, err, service.ErrInvalidToken)
+	assertRefresh(t, s, "1", other, true)
+}
+
+func TestConsumeRefreshTokenAtOnce(t *testing.T) {
+	s := newRefreshService(t, nil)
+	for range 20 {
+		token := createRefresh(t, s, "1")
+		assert.Equal(t, 1, countSuccesses(10, func() error {
+			_, err := s.ConsumeRefreshToken(t.Context(), "1", token)
+			return err
+		}))
+	}
+}
+
+func TestRefreshTokenKeyPrefix(t *testing.T) {
+	session := newRefreshService(t, nil)
+	mcp, err := service.NewRefreshTokenService(redisDB, lib.Config{RefreshTokenTTL: time.Hour, KeyPrefix: "mcp:"})
 	require.NoError(t, err)
 
-	// Clear all tokens to ensure clean state
-	err = rts.RevokeAllRefreshTokens(t.Context())
+	sessionToken, mcpToken := createRefresh(t, session, "1"), createRefresh(t, mcp, "1")
+	assertRefresh(t, session, "1", mcpToken, false)
+	assertRefresh(t, mcp, "1", sessionToken, false)
+
+	require.NoError(t, session.RevokeAllRefreshTokens(t.Context()))
+	assertRefresh(t, session, "1", sessionToken, false)
+	assertRefresh(t, mcp, "1", mcpToken, true)
+}
+
+func TestListRefreshTokens(t *testing.T) {
+	s := newRefreshService(t, nil)
+	short, err := service.NewRefreshTokenService(redisDB, lib.Config{RefreshTokenTTL: time.Hour})
 	require.NoError(t, err)
+	_, err = short.CreateRefreshTokenWithData(t.Context(), "1", []byte("phone"))
+	require.NoError(t, err)
+	_, err = s.CreateRefreshTokenWithData(t.Context(), "1", []byte("laptop"))
+	require.NoError(t, err)
+	createRefresh(t, s, "2")
+	createRefresh(t, s, "1:2")
+	// A token of v4.
+	require.NoError(t, redisDB.Set(t.Context(), "refresh:1:"+strings.Repeat("a", 255), "1", time.Hour).Err())
 
-	return rts
-}
+	list, err := s.ListRefreshTokens(t.Context(), "1")
+	require.NoError(t, err)
+	require.Len(t, list, 2)
+	assert.Equal(t, "laptop", string(list[0].Data))
+	assert.Equal(t, "phone", string(list[1].Data))
+	assert.WithinDuration(t, time.Now().Add(time.Hour), list[1].ExpiresAt, 5*time.Second)
 
-func TestNewRefreshTokenService(t *testing.T) {
-	t.Run("Should create service successfully", func(t *testing.T) {
-		_, err := service.NewRefreshTokenService(t.Context(), redisDB, config)
-		require.NoError(t, err)
-	})
-
-	t.Run("Should handle nil context", func(t *testing.T) {
-		_, err := service.NewRefreshTokenService(nil, redisDB, config)
-		require.NoError(t, err)
-	})
-
-	t.Run("Should fail with nil database", func(t *testing.T) {
-		_, err := service.NewRefreshTokenService(context.Background(), nil, config)
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "db is nil")
-	})
-
-	t.Run("Should fail with nil refresh token ttl", func(t *testing.T) {
-		invalidConfig := &lib.Config{RefreshTokenTTL: nil}
-		_, err := service.NewRefreshTokenService(context.Background(), redisDB, invalidConfig)
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "refresh token ttl is nil")
-	})
-}
-
-func TestCreateRefreshToken(t *testing.T) {
-	rts := setupService(t)
-
-	t.Run("Should create token successfully", func(t *testing.T) {
-		userID := "123"
-		token, err := rts.CreateRefreshToken(context.Background(), userID)
-
-		require.NoError(t, err)
-		assert.NotNil(t, token)
-		assert.NotEmpty(t, *token)
-		assert.Equal(t, 255, len(*token))
-	})
-
-	t.Run("Should fail with invalid user ID", func(t *testing.T) {
-		_, err := rts.CreateRefreshToken(context.Background(), "")
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "invalid user id")
-
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "invalid user id")
-	})
-
-	t.Run("Should handle nil context", func(t *testing.T) {
-		token, err := rts.CreateRefreshToken(nil, "123")
-		require.NoError(t, err)
-		assert.NotNil(t, token)
-		assert.NotEmpty(t, *token)
-	})
-
-	t.Run("Should create different tokens for same user", func(t *testing.T) {
-		userID := "456"
-		token1, err := rts.CreateRefreshToken(context.Background(), userID)
-		require.NoError(t, err)
-
-		token2, err := rts.CreateRefreshToken(context.Background(), userID)
-		require.NoError(t, err)
-
-		assert.NotEqual(t, *token1, *token2)
-	})
-}
-
-func TestVerifyRefreshToken(t *testing.T) {
-	rts := setupService(t)
-
-	t.Run("Should verify valid token", func(t *testing.T) {
-		userID := "123"
-		token, err := rts.CreateRefreshToken(context.Background(), userID)
-		require.NoError(t, err)
-
-		valid, err := rts.VerifyRefreshToken(context.Background(), userID, *token)
-		require.NoError(t, err)
-		assert.True(t, valid)
-	})
-
-	t.Run("Should return false for non-existent token", func(t *testing.T) {
-		userID := "123"
-		valid, err := rts.VerifyRefreshToken(context.Background(), userID, "non-existent-token-with-correct-length-padding-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
-		require.NoError(t, err)
-		assert.False(t, valid)
-	})
-
-	t.Run("Should fail with invalid user ID", func(t *testing.T) {
-		_, err := rts.VerifyRefreshToken(context.Background(), "", "some-token")
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "invalid user id")
-
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "invalid user id")
-	})
-
-	t.Run("Should fail with empty token", func(t *testing.T) {
-		_, err := rts.VerifyRefreshToken(context.Background(), "123", "")
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "empty token")
-	})
-
-	t.Run("Should fail with token too long", func(t *testing.T) {
-		longToken := string(make([]byte, 256))
-		for i := range longToken {
-			longToken = longToken[:i] + "a" + longToken[i+1:]
-		}
-
-		_, err := rts.VerifyRefreshToken(context.Background(), "123", longToken)
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "token too long")
-	})
-
-	t.Run("Should handle nil context", func(t *testing.T) {
-		userID := "123"
-		token, err := rts.CreateRefreshToken(context.Background(), userID)
-		require.NoError(t, err)
-
-		valid, err := rts.VerifyRefreshToken(nil, userID, *token)
-		require.NoError(t, err)
-		assert.True(t, valid)
-	})
-
-	t.Run("Should return false for revoked token", func(t *testing.T) {
-		userID := "123"
-		token, err := rts.CreateRefreshToken(context.Background(), userID)
-		require.NoError(t, err)
-
-		err = rts.RevokeRefreshToken(context.Background(), *token, userID)
-		require.NoError(t, err)
-
-		valid, err := rts.VerifyRefreshToken(context.Background(), userID, *token)
-		require.NoError(t, err)
-		assert.False(t, valid)
-	})
-
-	t.Run("Should return false for wrong user ID", func(t *testing.T) {
-		userID := "123"
-		token, err := rts.CreateRefreshToken(context.Background(), userID)
-		require.NoError(t, err)
-
-		// Try to verify with different user ID
-		valid, err := rts.VerifyRefreshToken(context.Background(), "456", *token)
-		require.NoError(t, err)
-		assert.False(t, valid)
-	})
-
-	t.Run("Should return false for expired token", func(t *testing.T) {
-		// Create config with very short duration
-		refreshTokenTTL := "100ms"
-		shortConfig := &lib.Config{RefreshTokenTTL: &refreshTokenTTL}
-		shortRts, err := service.NewRefreshTokenService(context.Background(), redisDB, shortConfig)
-		require.NoError(t, err)
-
-		userID := "789"
-		token, err := shortRts.CreateRefreshToken(context.Background(), userID)
-		require.NoError(t, err)
-
-		// Wait for token to expire
-		time.Sleep(150 * time.Millisecond)
-
-		// Verify token is expired (Redis TTL handles this automatically)
-		valid, err := shortRts.VerifyRefreshToken(context.Background(), userID, *token)
-		require.NoError(t, err)
-		assert.False(t, valid)
-	})
+	list, err = s.ListRefreshTokens(t.Context(), "3")
+	require.NoError(t, err)
+	assert.Empty(t, list)
 }
 
 func TestRevokeRefreshToken(t *testing.T) {
-	rts := setupService(t)
+	s := newRefreshService(t, nil)
+	first, second, third := createRefresh(t, s, "1"), createRefresh(t, s, "1"), createRefresh(t, s, "1")
 
-	t.Run("Should revoke token successfully", func(t *testing.T) {
-		userID := "123"
-		token, err := rts.CreateRefreshToken(context.Background(), userID)
-		require.NoError(t, err)
+	require.NoError(t, s.RevokeRefreshToken(t.Context(), first, "1"))
+	require.NoError(t, s.RevokeRefreshToken(t.Context(), first, "1")) // again
+	assertRefresh(t, s, "1", first, false)
 
-		err = rts.RevokeRefreshToken(context.Background(), *token, userID)
-		require.NoError(t, err)
-
-		valid, err := rts.VerifyRefreshToken(context.Background(), userID, *token)
-		require.NoError(t, err)
-		assert.False(t, valid)
-	})
-
-	t.Run("Should fail with invalid user ID", func(t *testing.T) {
-		err := rts.RevokeRefreshToken(context.Background(), "some-token", "")
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "invalid user id")
-
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "invalid user id")
-	})
-
-	t.Run("Should fail with empty token", func(t *testing.T) {
-		err := rts.RevokeRefreshToken(context.Background(), "", "123")
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "empty token")
-	})
-
-	t.Run("Should fail with token too long", func(t *testing.T) {
-		longToken := string(make([]byte, 256))
-		for i := range longToken {
-			longToken = longToken[:i] + "a" + longToken[i+1:]
-		}
-
-		err := rts.RevokeRefreshToken(context.Background(), longToken, "123")
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "token too long")
-	})
-
-	t.Run("Should not fail with non-existent token", func(t *testing.T) {
-		// Redis DEL is idempotent, no error if key doesn't exist
-		err := rts.RevokeRefreshToken(context.Background(), "non-existent-token-with-correct-length-padding-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "123")
-		require.NoError(t, err)
-	})
-
-	t.Run("Should not fail when revoking already revoked token", func(t *testing.T) {
-		userID := "123"
-		token, err := rts.CreateRefreshToken(context.Background(), userID)
-		require.NoError(t, err)
-
-		err = rts.RevokeRefreshToken(context.Background(), *token, userID)
-		require.NoError(t, err)
-
-		// Second revocation should not fail (idempotent)
-		err = rts.RevokeRefreshToken(context.Background(), *token, userID)
-		require.NoError(t, err)
-	})
-
-	t.Run("Should handle nil context", func(t *testing.T) {
-		userID := "123"
-		token, err := rts.CreateRefreshToken(context.Background(), userID)
-		require.NoError(t, err)
-
-		err = rts.RevokeRefreshToken(nil, *token, userID)
-		require.NoError(t, err)
-	})
+	got, err := s.VerifyRefreshToken(t.Context(), "1", second)
+	require.NoError(t, err)
+	require.NoError(t, s.RevokeRefreshTokenByID(t.Context(), "2", got.ID)) // another user
+	assertRefresh(t, s, "1", second, true)
+	require.NoError(t, s.RevokeRefreshTokenByID(t.Context(), "1", got.ID))
+	assertRefresh(t, s, "1", second, false)
+	assertRefresh(t, s, "1", third, true)
 }
 
 func TestRevokeAllUserRefreshTokens(t *testing.T) {
-	rts := setupService(t)
+	s := newRefreshService(t, nil)
+	first, second := createRefresh(t, s, "1"), createRefresh(t, s, "1")
+	others := map[string]string{}
+	for _, userID := range []string{"2", "11", "1:2", "*"} {
+		others[userID] = createRefresh(t, s, userID)
+	}
+	v4 := "refresh:1:" + strings.Repeat("a", 255)
+	require.NoError(t, redisDB.Set(t.Context(), v4, "1", time.Hour).Err())
 
-	t.Run("Should revoke all user tokens", func(t *testing.T) {
-		userID := "123"
+	require.NoError(t, s.RevokeAllUserRefreshTokens(t.Context(), "1"))
+	assertRefresh(t, s, "1", first, false)
+	assertRefresh(t, s, "1", second, false)
+	assert.Zero(t, redisDB.Exists(t.Context(), v4).Val())
+	for userID, token := range others {
+		assertRefresh(t, s, userID, token, true)
+	}
 
-		token1, err := rts.CreateRefreshToken(context.Background(), userID)
-		require.NoError(t, err)
-		token2, err := rts.CreateRefreshToken(context.Background(), userID)
-		require.NoError(t, err)
+	// "*" is a user ID, not a pattern.
+	require.NoError(t, s.RevokeAllUserRefreshTokens(t.Context(), "*"))
+	assertRefresh(t, s, "*", others["*"], false)
+	assertRefresh(t, s, "2", others["2"], true)
 
-		// Create token for another user
-		otherUserID := "456"
-		otherToken, err := rts.CreateRefreshToken(context.Background(), otherUserID)
-		require.NoError(t, err)
-
-		// Revoke all tokens for user 123
-		err = rts.RevokeAllUserRefreshTokens(context.Background(), userID)
-		require.NoError(t, err)
-
-		// Verify tokens for user 123 are revoked
-		valid1, err := rts.VerifyRefreshToken(context.Background(), userID, *token1)
-		require.NoError(t, err)
-		assert.False(t, valid1)
-
-		valid2, err := rts.VerifyRefreshToken(context.Background(), userID, *token2)
-		require.NoError(t, err)
-		assert.False(t, valid2)
-
-		// Verify other user's token is still valid
-		validOther, err := rts.VerifyRefreshToken(context.Background(), otherUserID, *otherToken)
-		require.NoError(t, err)
-		assert.True(t, validOther)
-	})
-
-	t.Run("Should fail with invalid user ID", func(t *testing.T) {
-		err := rts.RevokeAllUserRefreshTokens(context.Background(), "")
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "invalid user id")
-
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "invalid user id")
-	})
-
-	t.Run("Should handle user with no tokens", func(t *testing.T) {
-		err := rts.RevokeAllUserRefreshTokens(context.Background(), "999")
-		require.NoError(t, err)
-	})
-
-	t.Run("Should handle nil context", func(t *testing.T) {
-		err := rts.RevokeAllUserRefreshTokens(nil, "123")
-		require.NoError(t, err)
-	})
+	require.NoError(t, s.RevokeAllRefreshTokens(t.Context()))
+	assert.Empty(t, dumpRedis(t))
 }
 
-func TestRevokeAllRefreshTokens(t *testing.T) {
-	rts := setupService(t)
+func TestRefreshTokenErrors(t *testing.T) {
+	config := testConfig()
+	broken, err := service.NewRefreshTokenService(unreachableDB(t), config)
+	require.NoError(t, err)
 
-	t.Run("Should revoke all tokens for all users", func(t *testing.T) {
-		userID1 := "123"
-		userID2 := "456"
+	calls := map[string]func(s *service.RefreshTokenService, userID string) error{
+		"create": func(s *service.RefreshTokenService, u string) error {
+			_, err := s.CreateRefreshToken(t.Context(), u)
+			return err
+		},
+		"verify": func(s *service.RefreshTokenService, u string) error {
+			_, err := s.VerifyRefreshToken(t.Context(), u, "secret-token")
+			return err
+		},
+		"consume": func(s *service.RefreshTokenService, u string) error {
+			_, err := s.ConsumeRefreshToken(t.Context(), u, "secret-token")
+			return err
+		},
+		"list": func(s *service.RefreshTokenService, u string) error {
+			_, err := s.ListRefreshTokens(t.Context(), u)
+			return err
+		},
+		"revoke": func(s *service.RefreshTokenService, u string) error {
+			return s.RevokeRefreshToken(t.Context(), "secret-token", u)
+		},
+		"revoke all": func(s *service.RefreshTokenService, u string) error {
+			return s.RevokeAllUserRefreshTokens(t.Context(), u)
+		},
+	}
+	for name, call := range calls {
+		t.Run(name, func(t *testing.T) {
+			require.ErrorIs(t, call(broken, ""), service.ErrInvalidUserID)
 
-		token1, err := rts.CreateRefreshToken(context.Background(), userID1)
-		require.NoError(t, err)
-		token2, err := rts.CreateRefreshToken(context.Background(), userID2)
-		require.NoError(t, err)
-
-		// Revoke all tokens
-		err = rts.RevokeAllRefreshTokens(context.Background())
-		require.NoError(t, err)
-
-		// Verify all tokens are revoked
-		valid1, err := rts.VerifyRefreshToken(context.Background(), userID1, *token1)
-		require.NoError(t, err)
-		assert.False(t, valid1)
-
-		valid2, err := rts.VerifyRefreshToken(context.Background(), userID2, *token2)
-		require.NoError(t, err)
-		assert.False(t, valid2)
-	})
-
-	t.Run("Should handle when no tokens exist", func(t *testing.T) {
-		err := rts.RevokeAllRefreshTokens(context.Background())
-		require.NoError(t, err)
-	})
-
-	t.Run("Should handle nil context", func(t *testing.T) {
-		err := rts.RevokeAllRefreshTokens(nil)
-		require.NoError(t, err)
-	})
-}
-
-func TestInvalidConfig(t *testing.T) {
-	t.Run("Should fail with invalid duration format", func(t *testing.T) {
-		refreshTokenTTL := "invalid-duration"
-		invalidConfig := &lib.Config{RefreshTokenTTL: &refreshTokenTTL}
-		rts, err := service.NewRefreshTokenService(context.Background(), redisDB, invalidConfig)
-		require.NoError(t, err)
-
-		_, err = rts.CreateRefreshToken(context.Background(), "123")
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "time: invalid duration")
-	})
+			// Redis down is not an invalid token, and the error has no secret.
+			err := call(broken, "1")
+			require.Error(t, err)
+			require.NotErrorIs(t, err, service.ErrInvalidToken)
+			assert.NotContains(t, err.Error(), "secret-token")
+		})
+	}
 }

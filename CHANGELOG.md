@@ -5,16 +5,73 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [5.0.0] - Unreleased
+
+### Security
+
+- Redis no longer holds usable tokens: refresh tokens and password reset tokens are stored as SHA-256 hashes
+- `ConsumeRefreshToken` and `ConsumePasswordResetToken` check and revoke a token in one step: it works only once, even when it is used several times at the same moment
+- OTP: an attempt is counted before the code is compared, so simultaneous attempts cannot exceed the limit, and a code works only once
+- `VerifyAccessToken` checks the algorithm, the issuer, the audience and the type of the token, and requires an expiry
+- The JWT secret has 32 bytes at least
+- Errors no longer contain the names of the Redis keys
+- A user ID with `*`, `?`, `[` or `:` cannot revoke the tokens of another user
 
 ### Added
 
+- Access tokens: `Config.Audience`, `WithScope`, `WithClientID`, `WithExtra`, `Claim.HasScope`
+- Refresh tokens: `CreateRefreshTokenWithData`, `ListRefreshTokens`, `RevokeRefreshTokenByID`
+- `Config.KeyPrefix`, to keep several kinds of tokens apart in one Redis
+- Errors to compare with `errors.Is`: `ErrInvalidToken`, `ErrInvalidUserID`, `ErrInvalidOTP`, `ErrTooManyOTPAttempts`
 - `lib.NewPasswordHashWithCost` and `service.NewOTPServiceWithHasher`: choose the bcrypt cost, e.g. a low one in tests
+
+### Changed - BREAKING
+
+- `lib.Config` is filled by field, with `time.Duration` lifetimes and no default value; the constructors take it by value, without a context, and return an error
+- The `Create…` methods return a `string` instead of a `*string`
+- The `Verify…` methods return an error for an invalid token instead of `false`
+- A nil context is no longer accepted
+- Go 1.26
+
+### Removed
+
+- `lib.NewConfig`, and the Redis and `OTPSecret` fields of `Config`
+- `lib.RedisClient`: use `redis.NewClient`
+- `RevokePasswordResetToken`: use `ConsumePasswordResetToken`
+- `model/refresh-token`, deprecated in 4.1.0: use `model/auth`
+- The interfaces of the services: declare the one you need where you use it
+
+### Migration from v4
+
+**The tokens in Redis are no longer valid after the upgrade**: every user signs in again once, and a pending password reset or OTP must be asked again. The keys of v4 expire by themselves; `RevokeAllUserRefreshTokens` and `RevokeAllRefreshTokens` delete them too. The access tokens of v4 stay valid until they expire.
+
+```go
+// v4
+ttl := "168h"
+config := lib.NewConfig(issuer, secret, "15m", "", "", "", 0, &ttl, nil, nil)
+refresh, err := service.NewRefreshTokenService(ctx, rdb, config)
+token, err := refresh.CreateRefreshToken(ctx, userID) // *string
+
+valid, err := refresh.VerifyRefreshToken(ctx, userID, token)
+if err != nil || !valid { /* … */ }
+err = refresh.RevokeRefreshToken(ctx, token, userID)
+
+// v5
+config := lib.Config{Issuer: issuer, JWTSecret: secret, AccessTokenTTL: 15 * time.Minute, RefreshTokenTTL: 168 * time.Hour}
+refresh, err := service.NewRefreshTokenService(rdb, config)
+token, err := refresh.CreateRefreshToken(ctx, userID) // string
+
+_, err = refresh.ConsumeRefreshToken(ctx, userID, token)
+switch {
+case errors.Is(err, service.ErrInvalidToken): // sign in again
+case err != nil: // Redis
+}
+```
 
 ### Internal
 
 - GitLab CI: formatting, lint, `go mod tidy`, tests against a Redis service
-- Go 1.26, dependencies updated
+- Dependencies updated
 - Tests use the Redis of `TEST_REDIS_URL` instead of testcontainers
 
 ---
