@@ -50,7 +50,7 @@ type PasswordResetService struct {
 // Returns an error if the database client is nil or if PasswordResetTTL is not configured.
 //
 // Parameters:
-//   - ctx: Context for initialization (uses Background if nil)
+//   - ctx: Unused, kept for compatibility
 //   - db: Redis client for token storage
 //   - config: Configuration containing PasswordResetTTL
 //
@@ -64,16 +64,12 @@ type PasswordResetService struct {
 //	if err != nil {
 //	    log.Fatal(err)
 //	}
-func NewPasswordResetService(ctx context.Context, db *redis.Client, config *lib.Config) (*PasswordResetService, error) {
+func NewPasswordResetService(_ context.Context, db *redis.Client, config *lib.Config) (*PasswordResetService, error) {
 	if db == nil {
 		return nil, errors.New("db is nil")
 	}
 	if config.PasswordResetTTL == nil {
 		return nil, errors.New("password reset ttl is nil") // Should no go further
-	}
-
-	if ctx == nil {
-		ctx = context.Background()
 	}
 
 	service := &PasswordResetService{db, config}
@@ -275,8 +271,7 @@ func (prs *PasswordResetService) RevokeAllPasswordResetTokens(ctx context.Contex
 	}
 
 	keys := prs.db.Scan(ctx, 0, fmt.Sprintf("%s:*", redisStoreNamePasswordReset), 0).Iterator()
-	for keys.Next(ctx) {
-		key := keys.Val()
+	for key := range keys.Vals(ctx) {
 		if err := prs.db.Del(ctx, key).Err(); err != nil {
 			return fmt.Errorf("failed to delete key %s : %w", key, err)
 		}

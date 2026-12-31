@@ -1,0 +1,55 @@
+# Runs on merge requests, on main and on tags.
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_COMMIT_TAG
+
+stages:
+  - check
+
+default:
+  image: golang:1.26
+  interruptible: true
+
+variables:
+  GOPATH: $CI_PROJECT_DIR/.go
+  GOCACHE: $CI_PROJECT_DIR/.cache/go-build
+
+.go-cache:
+  cache:
+    key:
+      files:
+        - go.sum
+    paths:
+      - .go/pkg/mod/
+      - .cache/go-build/
+
+tidy:
+  extends: .go-cache
+  stage: check
+  script:
+    - go mod tidy -diff
+    - go mod verify
+
+# Formatting included (gofmt, see .golangci.yml).
+lint:
+  stage: check
+  image: golangci/golangci-lint:v2.15.0
+  script:
+    - golangci-lint config verify
+    - golangci-lint run ./...
+
+test:
+  extends: .go-cache
+  stage: check
+  services:
+    - name: redis:7-alpine
+      alias: redis
+  variables:
+    TEST_REDIS_URL: redis://redis:6379/0
+  script:
+    - go build ./...
+    - go test -race -covermode=atomic -coverpkg=./lib/...,./model/...,./service/...,./validation/... -coverprofile=coverage.out ./...
+    - go tool cover -func=coverage.out
+  coverage: '/total:\s+\(statements\)\s+(\d+\.\d+)%/'
