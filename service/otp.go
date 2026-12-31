@@ -4,449 +4,158 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strconv"
 	"time"
 
-	"github.com/bcetienne/tools-go-token/v4/lib"
-	"github.com/bcetienne/tools-go-token/v4/validation"
+	"github.com/bcetienne/tools-go-token/v5/lib"
+	"github.com/bcetienne/tools-go-token/v5/validation"
 	"github.com/redis/go-redis/v9"
 )
 
-const (
-	redisStoreNameOTP         string = "otp"
-	redisStoreNameOTPAttempts string = "otp:attempts"
-	maxAttempts               int    = 5
+// MaxOTPAttempts is how many times a one-time password can be tried.
+const MaxOTPAttempts = 5
+
+var (
+	// ErrInvalidOTP is returned for a one-time password that is malformed,
+	// wrong, unknown, expired or already used.
+	ErrInvalidOTP = errors.New("invalid or expired one-time password")
+	// ErrTooManyOTPAttempts is returned once a one-time password was tried
+	// MaxOTPAttempts times: even the right one is refused, and the user needs
+	// a new one.
+	ErrTooManyOTPAttempts = errors.New("too many one-time password attempts")
 )
 
-// OTPService manages one-time password (OTP) generation, verification, and rate limiting.
-// It uses Redis for storage with automatic expiration via TTL and bcrypt for secure hashing.
+// otpAttempt counts an attempt and returns the hash to compare. The attempt is
+// counted before the comparison, so that simultaneous attempts cannot exceed
+// the limit. It returns nil without a one-time password, and 0 above the
+// limit. A key of v4 is a string: it is not valid any more.
+var otpAttempt = redis.NewScript(`
+if redis.call('TYPE', KEYS[1]).ok ~= 'hash' then
+	return false
+end
+if redis.call('HINCRBY', KEYS[1], 'attempts', 1) > tonumber(ARGV[1]) then
+	return 0
+end
+return redis.call('HGET', KEYS[1], 'hash')
+`)
+
+// otpConsume deletes the one-time password if it is still the one compared.
+var otpConsume = redis.NewScript(`
+if redis.call('HGET', KEYS[1], 'hash') == ARGV[1] then
+	return redis.call('DEL', KEYS[1])
+end
+return 0
+`)
+
+// OTPService manages 6-digit one-time passwords in Redis. A user has one at
+// most: a new one replaces the previous one and its attempts.
 //
-// Key features:
-//   - Single active OTP per user (creating new OTP invalidates previous)
-//   - OTP codes are hashed with bcrypt before storage (security)
-//   - Rate limiting to prevent brute-force attacks (5 attempts max)
-//   - Single-use tokens (auto-revoked after successful verification)
-//   - Automatic expiration via Redis TTL
-//
-// Redis key patterns:
-//   - OTP storage: "otp:{userID}" → bcrypt hash of OTP code
-//   - Attempts tracking: "otp:attempts:{userID}" → counter (integer)
-//   - Both keys have the same TTL and expire together
+// It is stored under "<KeyPrefix>otp:<user ID>", a Redis hash with the bcrypt
+// hash of the code and the number of attempts.
 type OTPService struct {
-	db       *redis.Client
-	config   *lib.Config
-	hasher   lib.PasswordHashInterface
-	duration time.Duration
+	db     *redis.Client
+	prefix string
+	ttl    time.Duration
+	hasher lib.PasswordHashInterface
+	format *validation.OTPValidation
 }
 
-// OTPServiceInterface defines the methods for OTP management.
-type OTPServiceInterface interface {
-	CreateOTP(ctx context.Context, userID string) (*string, error)
-	VerifyOTP(ctx context.Context, userID string, otp string) (bool, error)
-	RevokeOTP(ctx context.Context, userID string) error
-	RevokeAllOTPs(ctx context.Context) error
+// NewOTPService returns an OTPService. It needs OTPTTL, and uses KeyPrefix.
+func NewOTPService(db *redis.Client, config lib.Config) (*OTPService, error) {
+	return NewOTPServiceWithHasher(db, config, lib.NewPasswordHash())
 }
 
-// NewOTPService creates a new OTP service instance with Redis persistence
-// using the default bcrypt hasher (cost factor 14).
-// Returns an error if the database client is nil or if OTPTTL is not configured.
-//
-// The service is initialized with:
-//   - A bcrypt hasher (cost factor 14) for secure OTP storage
-//   - Pre-parsed TTL duration for performance
-//
-// Parameters:
-//   - ctx: Unused, kept for compatibility
-//   - db: Redis client for OTP storage
-//   - config: Configuration containing OTPTTL
-//
-// Returns:
-//   - *OTPService: Initialized service ready for use
-//   - error: Configuration or database validation errors
-//
-// Example:
-//
-//	otpService, err := service.NewOTPService(ctx, redisClient, config)
-//	if err != nil {
-//	    log.Fatal(err)
-//	}
-func NewOTPService(ctx context.Context, db *redis.Client, config *lib.Config) (*OTPService, error) {
-	return NewOTPServiceWithHasher(ctx, db, config, nil)
-}
-
-// NewOTPServiceWithHasher creates a new OTP service instance with a custom hasher.
-// This is primarily useful for testing with a lower bcrypt cost factor to speed up tests.
-// If hasher is nil, uses the default hasher with cost factor 14.
-//
-// Parameters:
-//   - ctx: Unused, kept for compatibility
-//   - db: Redis client for OTP storage
-//   - config: Configuration containing OTPTTL
-//   - hasher: Custom password hasher (nil for default)
-//
-// Returns:
-//   - *OTPService: Initialized service ready for use
-//   - error: Configuration or database validation errors
-//
-// Example for testing:
-//
-//	hasher := lib.NewPasswordHashWithCost(4) // Fast for tests
-//	otpService, err := service.NewOTPServiceWithHasher(ctx, redisClient, config, hasher)
-func NewOTPServiceWithHasher(_ context.Context, db *redis.Client, config *lib.Config, hasher lib.PasswordHashInterface) (*OTPService, error) {
+// NewOTPServiceWithHasher is NewOTPService with another hasher, e.g. a fast one
+// in tests (lib.NewPasswordHashWithCost).
+func NewOTPServiceWithHasher(db *redis.Client, config lib.Config, hasher lib.PasswordHashInterface) (*OTPService, error) {
 	if db == nil {
-		return nil, errors.New("db is nil")
+		return nil, errNilDB
 	}
-	if config.OTPTTL == nil {
-		return nil, errors.New("one time password ttl is nil")
+	if config.OTPTTL <= 0 {
+		return nil, errors.New("one-time password ttl is not positive")
 	}
-
-	// Parse duration once during initialization
-	duration, err := time.ParseDuration(*config.OTPTTL)
-	if err != nil {
-		return nil, fmt.Errorf("invalid OTP TTL format: %w", err)
-	}
-
-	// Use default hasher if none provided
 	if hasher == nil {
-		hasher = lib.NewPasswordHash()
+		return nil, errors.New("hasher is nil")
 	}
-
-	service := &OTPService{
-		db:       db,
-		config:   config,
-		hasher:   hasher,
-		duration: duration,
-	}
-
-	return service, nil
+	return &OTPService{
+		db:     db,
+		prefix: config.KeyPrefix + "otp:",
+		ttl:    config.OTPTTL,
+		hasher: hasher,
+		format: validation.NewOTPValidation(),
+	}, nil
 }
 
-// CreateOTP generates a new 6-digit OTP code for the specified user.
-// The code is hashed with bcrypt before storage for security.
-// Creating a new OTP automatically invalidates any previous OTP for the user.
-// Both the OTP and attempt counter are reset with fresh TTL.
-//
-// Security features:
-//   - Code is hashed with bcrypt (cost 14) before storage
-//   - Previous OTP is automatically invalidated
-//   - Attempt counter is reset to 0
-//   - Both OTP and attempts expire together (same TTL)
-//
-// Parameters:
-//   - ctx: Context for the operation (uses Background if nil)
-//   - userID: User identifier as string (UUID, numeric ID, or any unique identifier)
-//
-// Returns:
-//   - *string: Pointer to the generated 6-digit OTP code (plaintext for sending via email/SMS)
-//   - error: Validation or storage errors
-//
-// Example:
-//
-//	otp, err := otpService.CreateOTP(ctx, "550e8400-e29b-41d4-a716-446655440000")
-//	if err != nil {
-//	    return err
-//	}
-//	// Send *otp to user via email: "Your code is: 387492"
-//	sendEmail(userEmail, *otp)
-func (otps *OTPService) CreateOTP(ctx context.Context, userID string) (*string, error) {
+// CreateOTP creates the one-time password of userID. Limit how often a user can
+// ask for one: each comes with MaxOTPAttempts new attempts.
+func (s *OTPService) CreateOTP(ctx context.Context, userID string) (string, error) {
 	if userID == "" {
-		return nil, errors.New("invalid user id")
+		return "", ErrInvalidUserID
 	}
-
-	if ctx == nil {
-		ctx = context.Background()
-	}
-
-	key := fmt.Sprintf("%s:%s", redisStoreNameOTP, userID)
-
 	otp, err := lib.GenerateOTP()
-	if err != nil {
-		return nil, err
-	}
-
-	hash, err := otps.hasher.Hash(otp)
-	if err != nil {
-		return nil, err
-	}
-
-	err = otps.db.Set(ctx, key, hash, otps.duration).Err()
-	if err != nil {
-		return nil, err
-	}
-
-	// Reset attempts counter - if this fails, rollback OTP creation
-	if err := otps.resetAttempts(ctx, userID); err != nil {
-		// Best effort rollback: delete the OTP we just created
-		_ = otps.db.Del(ctx, key)
-		return nil, fmt.Errorf("failed to reset attempts counter: %w", err)
-	}
-
-	return &otp, nil
-}
-
-// VerifyOTP checks if the provided OTP code is valid for the user.
-// Automatically increments the failed attempts counter on invalid attempts.
-// If verification succeeds, the OTP is automatically revoked (single-use).
-// Returns false if rate limit is exceeded (5 attempts).
-//
-// Verification flow:
-//  1. Validates OTP format (6 numeric digits)
-//  2. Checks rate limit (fails if >= 5 attempts)
-//  3. Retrieves hashed OTP from Redis
-//  4. Compares with bcrypt
-//  5. On success: revokes OTP immediately (single-use)
-//  6. On failure: increments attempts counter
-//
-// Security features:
-//   - Rate limiting prevents brute force (max 5 attempts)
-//   - Bcrypt comparison is timing-attack resistant
-//   - Single-use enforcement (auto-revoke on success)
-//   - Attempts counter incremented even if OTP not found (prevents enumeration)
-//
-// Parameters:
-//   - ctx: Context for the operation (uses Background if nil)
-//   - userID: User identifier as string (UUID, numeric ID, or any unique identifier)
-//   - otp: The OTP code to verify (must be 6 digits)
-//
-// Returns:
-//   - bool: true if OTP is valid and not rate-limited, false otherwise
-//   - error: Validation errors, rate limit exceeded, or storage errors
-//
-// Example:
-//
-//	valid, err := otpService.VerifyOTP(ctx, "550e8400-e29b-41d4-a716-446655440000", "387492")
-//	if err != nil {
-//	    if strings.Contains(err.Error(), "max attempts exceeded") {
-//	        return errors.New("too many attempts, request new code")
-//	    }
-//	    return err
-//	}
-//	if !valid {
-//	    return errors.New("invalid or expired OTP")
-//	}
-//	// OTP verified, proceed with authentication
-func (otps *OTPService) VerifyOTP(ctx context.Context, userID string, otp string) (bool, error) {
-	if userID == "" {
-		return false, errors.New("invalid user id")
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-
-	otpValidation := validation.NewOTPValidation()
-	if !otpValidation.ISOTPValid(otp) {
-		return false, errors.New("invalid otp")
-	}
-
-	// Check rate limit before verification
-	attemptsStr, err := otps.getAttempts(ctx, userID)
-	if err != nil {
-		return false, err
-	}
-	if attemptsStr != "" {
-		attempts, err := strconv.Atoi(attemptsStr)
-		if err != nil {
-			return false, fmt.Errorf("corrupted attempts counter: %w", err)
-		}
-		if attempts >= maxAttempts {
-			return false, errors.New("max attempts exceeded")
-		}
-	}
-
-	val, err := otps.db.Get(ctx, fmt.Sprintf("%s:%s", redisStoreNameOTP, userID)).Result()
-	if errors.Is(err, redis.Nil) {
-		// OTP not found - increment attempts (best effort, ignore error)
-		_, _ = otps.incrementAttempts(ctx, userID)
-		return false, nil
-	}
-	if err != nil {
-		return false, err
-	}
-
-	if !otps.hasher.CheckHash(otp, val) {
-		// Wrong OTP - increment attempts (best effort, ignore error)
-		_, _ = otps.incrementAttempts(ctx, userID)
-		return false, nil
-	}
-
-	// OTP is valid - revoke it immediately (single-use enforcement)
-	if err := otps.RevokeOTP(ctx, userID); err != nil {
-		return false, err
-	}
-
-	return true, nil
-}
-
-// RevokeOTP immediately invalidates the OTP and resets the attempt counter for a user.
-// Safe to call even if no OTP exists (idempotent operation).
-//
-// Use cases:
-//   - User requests a new OTP (old one is invalidated)
-//   - Admin manually revokes a user's OTP
-//   - Automatic revocation after successful verification
-//
-// Parameters:
-//   - ctx: Context for the operation (uses Background if nil)
-//   - userID: User identifier as string (UUID, numeric ID, or any unique identifier)
-//
-// Returns:
-//   - error: Validation or storage errors
-//
-// Example:
-//
-//	err := otpService.RevokeOTP(ctx, "550e8400-e29b-41d4-a716-446655440000")
-//	if err != nil {
-//	    log.Printf("Failed to revoke OTP: %v", err)
-//	}
-func (otps *OTPService) RevokeOTP(ctx context.Context, userID string) error {
-	if userID == "" {
-		return errors.New("invalid user id")
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-
-	err := otps.db.Del(ctx, fmt.Sprintf("%s:%s", redisStoreNameOTP, userID)).Err()
-	if err != nil {
-		return err
-	}
-
-	return otps.revokeAttempts(ctx, userID)
-}
-
-// RevokeAllOTPs revokes all OTP codes and attempt counters for all users.
-// Used for emergency security measures or testing cleanup.
-//
-// Warning: This is a destructive operation that affects all users.
-//
-// Use cases:
-//   - Security breach (invalidate all codes immediately)
-//   - System maintenance
-//   - Test cleanup
-//
-// Parameters:
-//   - ctx: Context for the operation (uses Background if nil)
-//
-// Returns:
-//   - error: Storage errors encountered during revocation
-//
-// Example:
-//
-//	// Emergency: security breach detected
-//	err := otpService.RevokeAllOTPs(ctx)
-//	if err != nil {
-//	    log.Fatal("Failed to revoke all OTPs: %v", err)
-//	}
-//	log.Println("All OTPs revoked successfully")
-func (otps *OTPService) RevokeAllOTPs(ctx context.Context) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-
-	keys := otps.db.Scan(ctx, 0, fmt.Sprintf("%s:*", redisStoreNameOTP), 0).Iterator()
-	for key := range keys.Vals(ctx) {
-		if err := otps.db.Del(ctx, key).Err(); err != nil {
-			return fmt.Errorf("failed to delete otp key %s : %w", key, err)
-		}
-	}
-
-	err := otps.revokeAllAttempts(ctx)
-	if err != nil {
-		return err
-	}
-
-	return keys.Err()
-}
-
-func (otps *OTPService) getAttempts(ctx context.Context, userID string) (string, error) {
-	if userID == "" {
-		return "", errors.New("invalid user id")
-	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
-
-	val, err := otps.db.Get(ctx, fmt.Sprintf("%s:%s", redisStoreNameOTPAttempts, userID)).Result()
-	if errors.Is(err, redis.Nil) {
-		return "", nil
-	}
 	if err != nil {
 		return "", err
 	}
-
-	return val, nil
-}
-
-func (otps *OTPService) incrementAttempts(ctx context.Context, userID string) (int, error) {
-	if userID == "" {
-		return 0, errors.New("invalid user id")
-	}
-
-	if ctx == nil {
-		ctx = context.Background()
-	}
-
-	key := fmt.Sprintf("%s:%s", redisStoreNameOTPAttempts, userID)
-
-	// Check if key exists to avoid race condition between INCR and EXPIRE
-	exists, err := otps.db.Exists(ctx, key).Result()
+	hash, err := s.hasher.Hash(otp)
 	if err != nil {
-		return 0, err
+		return "", fmt.Errorf("hash one-time password: %w", err)
+	}
+	key := s.prefix + userID
+	if _, err := s.db.TxPipelined(ctx, func(tx redis.Pipeliner) error {
+		tx.Del(ctx, key)
+		tx.HSet(ctx, key, "hash", hash)
+		tx.PExpire(ctx, key, s.ttl)
+		return nil
+	}); err != nil {
+		return "", fmt.Errorf("save one-time password: %w", err)
+	}
+	return otp, nil
+}
+
+// VerifyOTP checks the one-time password of userID and revokes it: it works
+// only once. It fails with ErrInvalidOTP or ErrTooManyOTPAttempts.
+func (s *OTPService) VerifyOTP(ctx context.Context, userID, otp string) error {
+	if userID == "" {
+		return ErrInvalidUserID
+	}
+	if !s.format.ISOTPValid(otp) {
+		return ErrInvalidOTP
 	}
 
-	if exists == 0 {
-		// Create key with TTL atomically (no race condition)
-		err = otps.db.Set(ctx, key, 1, otps.duration).Err()
-		if err != nil {
-			return 0, err
-		}
-		return 1, nil
+	keys := []string{s.prefix + userID}
+	result, err := otpAttempt.Run(ctx, s.db, keys, MaxOTPAttempts).Result()
+	if errors.Is(err, redis.Nil) {
+		return ErrInvalidOTP
 	}
-
-	// Key exists with TTL already set, safe to increment
-	newAttempts, err := otps.db.Incr(ctx, key).Result()
 	if err != nil {
-		return 0, err
+		return fmt.Errorf("read one-time password: %w", err)
+	}
+	hash, ok := result.(string)
+	if !ok {
+		return ErrTooManyOTPAttempts
+	}
+	if !s.hasher.CheckHash(otp, hash) {
+		return ErrInvalidOTP
 	}
 
-	return int(newAttempts), nil
+	deleted, err := otpConsume.Run(ctx, s.db, keys, hash).Int()
+	if err != nil {
+		return fmt.Errorf("consume one-time password: %w", err)
+	}
+	if deleted == 0 {
+		return ErrInvalidOTP // used or replaced since it was read
+	}
+	return nil
 }
 
-func (otps *OTPService) revokeAttempts(ctx context.Context, userID string) error {
+// RevokeOTP revokes the one-time password of userID, if any.
+func (s *OTPService) RevokeOTP(ctx context.Context, userID string) error {
 	if userID == "" {
-		return errors.New("invalid user id")
+		return ErrInvalidUserID
 	}
-
-	if ctx == nil {
-		ctx = context.Background()
-	}
-
-	return otps.db.Del(ctx, fmt.Sprintf("%s:%s", redisStoreNameOTPAttempts, userID)).Err()
+	return deleteKey(ctx, s.db, s.prefix+userID)
 }
 
-func (otps *OTPService) revokeAllAttempts(ctx context.Context) error {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-
-	keys := otps.db.Scan(ctx, 0, fmt.Sprintf("%s:*", redisStoreNameOTPAttempts), 0).Iterator()
-	for key := range keys.Vals(ctx) {
-		if err := otps.db.Del(ctx, key).Err(); err != nil {
-			return fmt.Errorf("failed to delete otp attempt key %s : %w", key, err)
-		}
-	}
-
-	return keys.Err()
-}
-
-func (otps *OTPService) resetAttempts(ctx context.Context, userID string) error {
-	if userID == "" {
-		return errors.New("invalid user id")
-	}
-
-	if ctx == nil {
-		ctx = context.Background()
-	}
-
-	return otps.db.Set(ctx, fmt.Sprintf("%s:%s", redisStoreNameOTPAttempts, userID), 0, otps.duration).Err()
+// RevokeAllOTPs revokes the one-time passwords of every user.
+func (s *OTPService) RevokeAllOTPs(ctx context.Context) error {
+	return deleteKeys(ctx, s.db, s.prefix)
 }

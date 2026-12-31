@@ -1,303 +1,192 @@
 package service
 
 import (
+	"cmp"
 	"context"
-	"fmt"
-
 	"errors"
+	"fmt"
+	"slices"
+	"strings"
 	"time"
 
-	"github.com/bcetienne/tools-go-token/v4/lib"
+	"github.com/bcetienne/tools-go-token/v5/lib"
+	"github.com/bcetienne/tools-go-token/v5/validation"
 	"github.com/redis/go-redis/v9"
-
-	"github.com/bcetienne/tools-go-token/v4/validation"
 )
 
-const (
-	// refreshTokenMaxLength defines the maximum character length for refresh tokens.
-	// Tokens are 255-character cryptographically secure random strings.
-	refreshTokenMaxLength int = 255
+// refreshTokenLength is the length of the refresh tokens created.
+const refreshTokenLength = 255
 
-	// redisStoreNameRefreshToken is the Redis key prefix for refresh token storage.
-	// Key pattern: "refresh:{userID}:{token}" with value "1" (existence check).
-	// Multiple tokens per user are supported (multi-device sessions).
-	redisStoreNameRefreshToken string = "refresh"
-)
-
-// RefreshTokenService manages long-lived refresh tokens with Redis persistence.
-// Supports multiple active tokens per user for multi-device sessions.
+// RefreshTokenService manages long-lived refresh tokens in Redis. A user can
+// have several of them, one per device.
 //
-// Key features:
-//   - Multi-token support: Users can have multiple active tokens simultaneously
-//   - Redis storage with automatic TTL expiration
-//   - Cryptographically secure 255-character tokens
-//   - User-scoped revocation (logout single device) and global revocation (logout all)
-//
-// Redis key pattern:
-//   - Key: "refresh:{userID}:{token}"
-//   - Value: "1" (existence indicates validity)
-//   - TTL: Configured via RefreshTokenTTL (default: 1 hour)
-//
-// Multi-device support example:
-//
-//	User 123 logs in on phone → refresh:123:abc...
-//	Same user logs in on laptop → refresh:123:def...
-//	Both tokens remain valid until expiration or explicit revocation
+// A token is stored under "<KeyPrefix>refresh:<user ID>:<SHA-256 of the
+// token>", with its data as value and its lifetime as TTL.
 type RefreshTokenService struct {
 	db     *redis.Client
-	config *lib.Config
+	prefix string
+	ttl    time.Duration
 }
 
-// NewRefreshTokenService creates a new refresh token service instance with Redis persistence.
-// Returns an error if the database client is nil or if RefreshTokenTTL is not configured.
-//
-// Parameters:
-//   - ctx: Unused, kept for compatibility
-//   - db: Redis client for token storage
-//   - config: Configuration containing RefreshTokenTTL
-//
-// Returns:
-//   - *RefreshTokenService: Initialized service ready for use
-//   - error: Configuration or database validation errors
-//
-// Example:
-//
-//	refreshService, err := service.NewRefreshTokenService(ctx, redisClient, config)
-//	if err != nil {
-//	    log.Fatal(err)
-//	}
-func NewRefreshTokenService(_ context.Context, db *redis.Client, config *lib.Config) (*RefreshTokenService, error) {
+// RefreshToken is a refresh token as Redis knows it, without its secret.
+type RefreshToken struct {
+	// ID is the hash of the token. It names the token to revoke it
+	// (RevokeRefreshTokenByID), and cannot be used in its place.
+	ID string
+	// Data is what CreateRefreshTokenWithData attached to the token.
+	Data      []byte
+	ExpiresAt time.Time
+}
+
+// NewRefreshTokenService returns a RefreshTokenService. It needs
+// RefreshTokenTTL, and uses KeyPrefix.
+func NewRefreshTokenService(db *redis.Client, config lib.Config) (*RefreshTokenService, error) {
 	if db == nil {
-		return nil, errors.New("db is nil")
+		return nil, errNilDB
 	}
-	if config.RefreshTokenTTL == nil {
-		return nil, errors.New("refresh token ttl is nil") // Should no go further
+	if config.RefreshTokenTTL <= 0 {
+		return nil, errors.New("refresh token ttl is not positive")
 	}
-
-	service := &RefreshTokenService{db, config}
-
-	return service, nil
+	return &RefreshTokenService{db: db, prefix: config.KeyPrefix + "refresh:", ttl: config.RefreshTokenTTL}, nil
 }
 
-// CreateRefreshToken generates a new refresh token for the specified user.
-// Multiple tokens can exist per user (multi-device sessions).
-// The token is a 255-character cryptographically secure random string.
-//
-// Token lifecycle:
-//   - Created with configured TTL (default: 1 hour)
-//   - Automatically expires via Redis TTL
-//   - Does not invalidate existing tokens for the same user
-//
-// Parameters:
-//   - ctx: Context for the operation (uses Background if nil)
-//   - userID: User identifier as string (UUID, numeric ID, or any unique identifier)
-//
-// Returns:
-//   - *string: Pointer to the generated refresh token (255 characters)
-//   - error: Validation or storage errors
-//
-// Example:
-//
-//	token, err := refreshService.CreateRefreshToken(ctx, "550e8400-e29b-41d4-a716-446655440000")
-//	if err != nil {
-//	    return err
-//	}
-//	// Send token to client (store securely, httpOnly cookie recommended)
-//	setRefreshTokenCookie(w, *token)
-func (rts *RefreshTokenService) CreateRefreshToken(ctx context.Context, userID string) (*string, error) {
-	if userID == "" {
-		return nil, errors.New("invalid user id")
-	}
+func (s *RefreshTokenService) userPrefix(userID string) string { return s.prefix + userID + ":" }
 
-	if ctx == nil {
-		ctx = context.Background()
-	}
-
-	// Parse duration from configuration
-	duration, err := time.ParseDuration(*rts.config.RefreshTokenTTL)
-	if err != nil {
-		return nil, err
-	}
-
-	// Create a random token
-	token, err := lib.GenerateRandomString(refreshTokenMaxLength)
-	if err != nil {
-		return nil, err
-	}
-
-	// Add the token to Redis
-	if err := rts.db.Set(ctx, fmt.Sprintf("%s:%s:%s", redisStoreNameRefreshToken, userID, token), "1", duration).Err(); err != nil {
-		return nil, err
-	}
-
-	return &token, nil
+// CreateRefreshToken creates a refresh token. The others of the user stay valid.
+func (s *RefreshTokenService) CreateRefreshToken(ctx context.Context, userID string) (string, error) {
+	return s.CreateRefreshTokenWithData(ctx, userID, nil)
 }
 
-// VerifyRefreshToken checks if the provided refresh token is valid for the user.
-// Validates token format and checks existence in Redis.
-//
-// Verification process:
-//  1. Validate userID is not empty
-//  2. Validate token format (length, non-empty)
-//  3. Check Redis key "refresh:{userID}:{token}" exists
-//
-// Parameters:
-//   - ctx: Context for the operation (uses Background if nil)
-//   - userID: User identifier as string (UUID, numeric ID, or any unique identifier)
-//   - token: The refresh token to verify (255 characters)
-//
-// Returns:
-//   - bool: true if token is valid and not expired, false otherwise
-//   - error: Validation errors or Redis connection errors
-//
-// Example:
-//
-//	valid, err := refreshService.VerifyRefreshToken(ctx, "550e8400-e29b-41d4-a716-446655440000", tokenString)
-//	if err != nil {
-//	    return err
-//	}
-//	if !valid {
-//	    return errors.New("invalid or expired refresh token")
-//	}
-//	// Token valid - generate new access token
-func (rts *RefreshTokenService) VerifyRefreshToken(ctx context.Context, userID string, token string) (bool, error) {
+// CreateRefreshTokenWithData creates a refresh token that carries data: a
+// device name, the scope granted… Redis stores data as it is.
+func (s *RefreshTokenService) CreateRefreshTokenWithData(ctx context.Context, userID string, data []byte) (string, error) {
 	if userID == "" {
-		return false, errors.New("invalid user id")
+		return "", ErrInvalidUserID
 	}
-
-	if err := validation.IsIncomingTokenValid(token, refreshTokenMaxLength); err != nil {
-		return false, err
+	token, err := lib.GenerateRandomString(refreshTokenLength)
+	if err != nil {
+		return "", err
 	}
-
-	if ctx == nil {
-		ctx = context.Background()
+	if err := s.db.Set(ctx, s.userPrefix(userID)+hashToken(token), data, s.ttl).Err(); err != nil {
+		return "", fmt.Errorf("save refresh token: %w", err)
 	}
+	return token, nil
+}
 
-	val, err := rts.db.Get(ctx, fmt.Sprintf("%s:%s:%s", redisStoreNameRefreshToken, userID, token)).Result()
+// VerifyRefreshToken returns a refresh token of userID and leaves it valid, or
+// fails with ErrInvalidToken. To exchange it for a new one, use
+// ConsumeRefreshToken.
+func (s *RefreshTokenService) VerifyRefreshToken(ctx context.Context, userID, token string) (RefreshToken, error) {
+	return s.read(ctx, userID, token, false)
+}
+
+// ConsumeRefreshToken returns a refresh token of userID and revokes it, in one
+// step: when the same token is used several times at once, only one call
+// succeeds. The others fail with ErrInvalidToken.
+func (s *RefreshTokenService) ConsumeRefreshToken(ctx context.Context, userID, token string) (RefreshToken, error) {
+	return s.read(ctx, userID, token, true)
+}
+
+func (s *RefreshTokenService) read(ctx context.Context, userID, token string, consume bool) (RefreshToken, error) {
+	if userID == "" {
+		return RefreshToken{}, ErrInvalidUserID
+	}
+	if err := validation.IsIncomingTokenValid(token, refreshTokenLength); err != nil {
+		return RefreshToken{}, fmt.Errorf("%w: %w", ErrInvalidToken, err)
+	}
+	return s.get(ctx, userID, hashToken(token), consume)
+}
+
+// get reads a refresh token, and deletes it in the same transaction to consume it.
+func (s *RefreshTokenService) get(ctx context.Context, userID, id string, consume bool) (RefreshToken, error) {
+	key := s.userPrefix(userID) + id
+	var data *redis.StringCmd
+	var ttl *redis.DurationCmd
+	_, err := s.db.TxPipelined(ctx, func(tx redis.Pipeliner) error {
+		data = tx.Get(ctx, key)
+		ttl = tx.PTTL(ctx, key)
+		if consume {
+			tx.Del(ctx, key)
+		}
+		return nil
+	})
 	if errors.Is(err, redis.Nil) {
-		return false, nil // Token doesn't exist or expired - not an error
+		return RefreshToken{}, ErrInvalidToken
 	}
 	if err != nil {
-		return false, err // Real Redis error
+		return RefreshToken{}, fmt.Errorf("read refresh token: %w", err)
 	}
-	return val == "1", nil
+	return RefreshToken{ID: id, Data: []byte(data.Val()), ExpiresAt: time.Now().Add(ttl.Val())}, nil
 }
 
-// RevokeRefreshToken immediately invalidates a specific refresh token.
-// Other tokens for the same user remain valid (single-device logout).
-//
-// Use cases:
-//   - User logs out from one device (other devices remain logged in)
-//   - Security measure after suspicious activity on specific device
-//
-// Parameters:
-//   - ctx: Context for the operation (uses Background if nil)
-//   - token: The refresh token to revoke (255 characters)
-//   - userID: User identifier as string (UUID, numeric ID, or any unique identifier)
-//
-// Returns:
-//   - error: Validation or storage errors
-//
-// Example:
-//
-//	// User clicks "Logout" button
-//	err := refreshService.RevokeRefreshToken(ctx, tokenFromCookie, "550e8400-e29b-41d4-a716-446655440000")
-//	if err != nil {
-//	    log.Printf("Failed to revoke token: %v", err)
-//	}
-//	// Clear client-side cookie
-func (rts *RefreshTokenService) RevokeRefreshToken(ctx context.Context, token string, userID string) error {
+// ListRefreshTokens lists the valid refresh tokens of userID, the last to
+// expire first.
+func (s *RefreshTokenService) ListRefreshTokens(ctx context.Context, userID string) ([]RefreshToken, error) {
 	if userID == "" {
-		return errors.New("invalid user id")
+		return nil, ErrInvalidUserID
+	}
+	ids := map[string]bool{}
+	err := scanKeys(ctx, s.db, s.userPrefix(userID), func(id string) error {
+		// Neither the tokens of v4, no longer valid, nor those of a user
+		// whose ID starts with "<userID>:".
+		if len(id) == len(hashToken("")) && !strings.Contains(id, ":") {
+			ids[id] = true
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 
-	if err := validation.IsIncomingTokenValid(token, refreshTokenMaxLength); err != nil {
-		return err
+	tokens := make([]RefreshToken, 0, len(ids))
+	for id := range ids {
+		token, err := s.get(ctx, userID, id, false)
+		if errors.Is(err, ErrInvalidToken) {
+			continue // expired or revoked since the scan
+		}
+		if err != nil {
+			return nil, err
+		}
+		tokens = append(tokens, token)
 	}
-
-	if ctx == nil {
-		ctx = context.Background()
-	}
-
-	return rts.db.Del(ctx, fmt.Sprintf("%s:%s:%s", redisStoreNameRefreshToken, userID, token)).Err()
+	slices.SortFunc(tokens, func(a, b RefreshToken) int {
+		return cmp.Or(b.ExpiresAt.Compare(a.ExpiresAt), cmp.Compare(a.ID, b.ID))
+	})
+	return tokens, nil
 }
 
-// RevokeAllUserRefreshTokens invalidates all refresh tokens for a specific user.
-// Logs out the user from all devices simultaneously.
-//
-// Use cases:
-//   - User clicks "Logout from all devices" in account settings
-//   - Password change (force re-login everywhere)
-//   - Security breach detected for specific user
-//
-// Parameters:
-//   - ctx: Context for the operation (uses Background if nil)
-//   - userID: User identifier as string (UUID, numeric ID, or any unique identifier)
-//
-// Returns:
-//   - error: Storage errors encountered during revocation
-//
-// Example:
-//
-//	// User changes password - force logout everywhere
-//	err := refreshService.RevokeAllUserRefreshTokens(ctx, "550e8400-e29b-41d4-a716-446655440000")
-//	if err != nil {
-//	    return fmt.Errorf("failed to revoke user sessions: %w", err)
-//	}
-func (rts *RefreshTokenService) RevokeAllUserRefreshTokens(ctx context.Context, userID string) error {
+// RevokeRefreshToken revokes a refresh token: sign out of one device. A token
+// that is not valid any more is not an error.
+func (s *RefreshTokenService) RevokeRefreshToken(ctx context.Context, token, userID string) error {
+	return s.RevokeRefreshTokenByID(ctx, userID, hashToken(token))
+}
+
+// RevokeRefreshTokenByID revokes a refresh token of ListRefreshTokens. A token
+// that is not valid any more is not an error.
+func (s *RefreshTokenService) RevokeRefreshTokenByID(ctx context.Context, userID, id string) error {
 	if userID == "" {
-		return errors.New("invalid user id")
+		return ErrInvalidUserID
 	}
-
-	if ctx == nil {
-		ctx = context.Background()
-	}
-
-	keys := rts.db.Scan(ctx, 0, fmt.Sprintf("%s:%s:*", redisStoreNameRefreshToken, userID), 0).Iterator()
-	for key := range keys.Vals(ctx) {
-		if err := rts.db.Del(ctx, key).Err(); err != nil {
-			return fmt.Errorf("failed to delete key %s : %w", key, err)
-		}
-	}
-
-	return keys.Err()
+	return deleteKey(ctx, s.db, s.userPrefix(userID)+id)
 }
 
-// RevokeAllRefreshTokens revokes all refresh tokens for all users.
-// Used for emergency security measures or system maintenance.
-//
-// Warning: This is a destructive operation that logs out all users.
-//
-// Use cases:
-//   - Security breach (invalidate all sessions immediately)
-//   - System maintenance (force all users to re-authenticate)
-//   - Test cleanup
-//
-// Parameters:
-//   - ctx: Context for the operation (uses Background if nil)
-//
-// Returns:
-//   - error: Storage errors encountered during revocation
-//
-// Example:
-//
-//	// Emergency: security breach detected
-//	err := refreshService.RevokeAllRefreshTokens(ctx)
-//	if err != nil {
-//	    log.Fatal("Failed to revoke all tokens: %v", err)
-//	}
-//	log.Println("All users logged out - system secure")
-func (rts *RefreshTokenService) RevokeAllRefreshTokens(ctx context.Context) error {
-	if ctx == nil {
-		ctx = context.Background()
+// RevokeAllUserRefreshTokens revokes the refresh tokens of userID: sign out of
+// every device.
+func (s *RefreshTokenService) RevokeAllUserRefreshTokens(ctx context.Context, userID string) error {
+	if userID == "" {
+		return ErrInvalidUserID
 	}
-
-	keys := rts.db.Scan(ctx, 0, fmt.Sprintf("%s:*", redisStoreNameRefreshToken), 0).Iterator()
-	for key := range keys.Vals(ctx) {
-		if err := rts.db.Del(ctx, key).Err(); err != nil {
-			return fmt.Errorf("failed to delete key %s : %w", key, err)
+	prefix := s.userPrefix(userID)
+	return scanKeys(ctx, s.db, prefix, func(rest string) error {
+		if strings.Contains(rest, ":") {
+			return nil // a user whose ID starts with "<userID>:"
 		}
-	}
+		return deleteKey(ctx, s.db, prefix+rest)
+	})
+}
 
-	return keys.Err()
+// RevokeAllRefreshTokens revokes the refresh tokens of every user, those
+// created by v4 included.
+func (s *RefreshTokenService) RevokeAllRefreshTokens(ctx context.Context) error {
+	return deleteKeys(ctx, s.db, s.prefix)
 }

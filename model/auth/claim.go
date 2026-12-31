@@ -1,27 +1,31 @@
 package auth
 
-import "github.com/golang-jwt/jwt/v5"
+import (
+	"slices"
+	"strings"
 
-// Claim represents the JWT token claims structure.
-// Extends jwt.RegisteredClaims with custom fields for token type and email.
-//
-// Custom fields:
-//   - KeyType: Discriminator for token type ("access" vs other types)
-//   - Email: User's email address for quick access
-//
-// Standard JWT claims (inherited from jwt.RegisteredClaims):
-//   - Subject: User's unique identifier (UUID or numeric ID as string) - RFC 7519 compliant
-//   - ExpiresAt: Token expiration timestamp
-//   - IssuedAt: Token creation timestamp
-//   - NotBefore: Token valid-from timestamp
-//   - Issuer: Application identifier
-//   - ID (jti): Unique token identifier (UUID)
-//
-// JSON serialization:
-//   - Tags enable JWT marshaling/unmarshaling
-//   - Example: {"key_type": "access", "email": "user@example.com", "sub": "550e8400-...", "exp": 1234567890, ...}
+	"github.com/golang-jwt/jwt/v5"
+)
+
+// KeyTypeAccess is the KeyType of an access token.
+const KeyTypeAccess = "access"
+
+// Claim holds the claims of an access token. The user ID is in Subject.
 type Claim struct {
 	KeyType string `json:"key_type"`
-	Email   string `json:"email"`
+	Email   string `json:"email,omitempty"`
+	// Scope is a space-separated list (RFC 8693, section 4.2).
+	Scope string `json:"scope,omitempty"`
+	// ClientID is the OAuth client the token was issued to (RFC 8693,
+	// section 4.3).
+	ClientID string `json:"client_id,omitempty"`
+	// Extra holds the claims of the application, apart from the others so
+	// that they cannot replace one.
+	Extra map[string]any `json:"ext,omitempty"`
 	jwt.RegisteredClaims
+}
+
+// HasScope reports whether Scope contains scope.
+func (c *Claim) HasScope(scope string) bool {
+	return slices.Contains(strings.Fields(c.Scope), scope)
 }

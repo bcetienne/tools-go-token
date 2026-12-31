@@ -5,150 +5,135 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/bcetienne/tools-go-token/v4/lib"
-	modelAuth "github.com/bcetienne/tools-go-token/v4/model/auth"
+	"github.com/bcetienne/tools-go-token/v5/lib"
+	modelAuth "github.com/bcetienne/tools-go-token/v5/model/auth"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/google/uuid"
 )
 
-// AccessTokenService manages JWT access token creation and verification.
-// Unlike other services, this operates in-memory without database persistence.
-// Access tokens are stateless, short-lived credentials verified using the JWT secret.
-//
-// Architecture:
-//   - Stateless: No Redis/database storage required
-//   - Short-lived: Configured via JWTExpiry (typically 15 minutes)
-//   - Signed with HS256: Uses JWTSecret for signing and verification
-//   - Claims include: UserID, email (subject), issuer, expiration, UUID (jti)
+// accessTokenLeeway is the clock difference accepted between two servers.
+const accessTokenLeeway = 5 * time.Second
+
+// AccessTokenService issues and checks stateless JWT access tokens (HS256).
 type AccessTokenService struct {
-	config *lib.Config
+	issuer   string
+	audience string
+	secret   []byte
+	ttl      time.Duration
+	parser   *jwt.Parser
 }
 
-// AccessTokenServiceInterface defines the methods for JWT access token management.
-type AccessTokenServiceInterface interface {
-	CreateAccessToken(user *modelAuth.User) (string, error)
-	VerifyAccessToken(token string) (*modelAuth.Claim, error)
-}
+// NewAccessTokenService returns an AccessTokenService. It needs Issuer,
+// JWTSecret and AccessTokenTTL, and uses Audience.
+func NewAccessTokenService(config lib.Config) (*AccessTokenService, error) {
+	switch {
+	case config.Issuer == "":
+		return nil, errors.New("issuer is empty")
+	case len(config.JWTSecret) < lib.MinJWTSecretLength:
+		return nil, fmt.Errorf("jwt secret is shorter than %d bytes", lib.MinJWTSecretLength)
+	case config.AccessTokenTTL <= 0:
+		return nil, errors.New("access token ttl is not positive")
+	}
 
-// NewAccessTokenService creates a new access token service instance.
-// No database connection required - access tokens are stateless JWT tokens.
-//
-// Parameters:
-//   - config: Configuration containing Issuer, JWTSecret, and JWTExpiry
-//
-// Returns:
-//   - *AccessTokenService: Service ready for token creation and verification
-//
-// Example:
-//
-//	config := lib.NewConfig("myapp", "secret", "15m", ...)
-//	accessService := service.NewAccessTokenService(config)
-//	token, err := accessService.CreateAccessToken(user)
-func NewAccessTokenService(config *lib.Config) *AccessTokenService {
+	options := []jwt.ParserOption{
+		jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}),
+		jwt.WithIssuer(config.Issuer),
+		jwt.WithExpirationRequired(),
+		jwt.WithIssuedAt(),
+		jwt.WithLeeway(accessTokenLeeway),
+	}
+	if config.Audience != "" {
+		options = append(options, jwt.WithAudience(config.Audience))
+	}
 	return &AccessTokenService{
-		config: config,
-	}
+		issuer:   config.Issuer,
+		audience: config.Audience,
+		secret:   []byte(config.JWTSecret),
+		ttl:      config.AccessTokenTTL,
+		parser:   jwt.NewParser(options...),
+	}, nil
 }
 
-// CreateAccessToken generates a new JWT access token for an authenticated user.
-// The token is signed with HS256 and includes standard JWT claims plus custom email field.
-//
-// Token structure (RFC 7519 compliant):
-//   - KeyType: "access" (distinguishes from other token types)
-//   - Email: User's email address (custom claim)
-//   - Subject: User's unique identifier (UUID or numeric ID as string) - standard claim
-//   - Issuer: Configured application issuer
-//   - ExpiresAt: Current time + configured JWTExpiry
-//   - IssuedAt/NotBefore: Current time
-//   - ID (jti): Random UUID for token uniqueness
-//
-// Parameters:
-//   - user: Authenticated user containing ID and Email
-//
-// Returns:
-//   - string: Signed JWT token (format: header.payload.signature)
-//   - error: Token generation or signing errors
-//
-// Example:
-//
-//	user := modelAuth.User("550e8400-e29b-41d4-a716-446655440000", "user@example.com")
-//	token, err := accessService.CreateAccessToken(user)
-//	if err != nil {
-//	    return err
-//	}
-//	// Send token to client: {"access_token": "eyJhbGciOi..."}
-func (at *AccessTokenService) CreateAccessToken(user *modelAuth.User) (string, error) {
-	duration, err := time.ParseDuration(at.config.JWTExpiry)
-	if err != nil {
-		return "", err
+// AccessTokenOption adds claims to an access token.
+type AccessTokenOption func(*modelAuth.Claim)
+
+// WithScope sets the scope claim, a space-separated list.
+func WithScope(scope string) AccessTokenOption {
+	return func(c *modelAuth.Claim) { c.Scope = scope }
+}
+
+// WithClientID sets the client_id claim: the OAuth client the token is for.
+func WithClientID(clientID string) AccessTokenOption {
+	return func(c *modelAuth.Claim) { c.ClientID = clientID }
+}
+
+// WithExtra sets the claims of the application (Claim.Extra). Anyone who holds
+// the token can read them. Numbers are read back as float64.
+func WithExtra(extra map[string]any) AccessTokenOption {
+	return func(c *modelAuth.Claim) { c.Extra = extra }
+}
+
+// CreateAccessToken returns a signed access token for user.
+func (s *AccessTokenService) CreateAccessToken(user *modelAuth.User, options ...AccessTokenOption) (string, error) {
+	if user == nil || user.ID == "" {
+		return "", ErrInvalidUserID
 	}
 
-	claim := modelAuth.Claim{
-		KeyType: "access",
+	now := time.Now()
+	claim := &modelAuth.Claim{
+		KeyType: modelAuth.KeyTypeAccess,
 		Email:   user.Email,
 		RegisteredClaims: jwt.RegisteredClaims{
-			ExpiresAt: jwt.NewNumericDate(time.Now().Add(duration)),
-			IssuedAt:  jwt.NewNumericDate(time.Now()),
-			NotBefore: jwt.NewNumericDate(time.Now()),
-			Issuer:    at.config.Issuer,
+			Issuer:    s.issuer,
 			Subject:   user.ID,
-			ID:        uuid.New().String(),
+			ExpiresAt: jwt.NewNumericDate(now.Add(s.ttl)),
+			IssuedAt:  jwt.NewNumericDate(now),
+			NotBefore: jwt.NewNumericDate(now),
+			ID:        uuid.NewString(),
 		},
 	}
-	token := jwt.NewWithClaims(jwt.SigningMethodHS256, claim)
-	return token.SignedString([]byte(at.config.JWTSecret))
+	if s.audience != "" {
+		claim.Audience = jwt.ClaimStrings{s.audience}
+	}
+	for _, option := range options {
+		option(claim)
+	}
+	token, err := jwt.NewWithClaims(jwt.SigningMethodHS256, claim).SignedString(s.secret)
+	if err != nil {
+		return "", fmt.Errorf("sign access token: %w", err)
+	}
+	return token, nil
 }
 
-// VerifyAccessToken validates and parses a JWT access token.
-// Verification includes signature check, expiration, and claim structure validation.
+// VerifyAccessToken checks the signature, the algorithm, the lifetime, the
+// issuer, the audience and the type of an access token, and returns its claims.
 //
-// Verification process:
-//  1. Parse JWT and verify HS256 signature using JWTSecret
-//  2. Check expiration with 5-second leeway (clock skew tolerance)
-//  3. Validate claim structure matches expected format
-//  4. Return parsed claims if valid
-//
-// Special handling:
-//   - If token is expired (jwt.ErrTokenExpired), claims are still returned
-//     along with the error, allowing the caller to extract Subject (user ID) for
-//     refresh token verification
-//
-// Parameters:
-//   - token: JWT access token string to verify
-//
-// Returns:
-//   - *modelAuth.Claim: Parsed token claims (nil if invalid)
-//   - error: jwt.ErrTokenExpired if expired but structurally valid,
-//     other errors for invalid signature, malformed token, etc.
-//
-// Example:
-//
-//	claim, err := accessService.VerifyAccessToken(tokenString)
-//	if err != nil {
-//	    if errors.Is(err, jwt.ErrTokenExpired) {
-//	        // Token expired - user can refresh using refresh token
-//	        return handleTokenRefresh(claim.Subject)
-//	    }
-//	    return errors.New("invalid token")
-//	}
-//	// Token valid - proceed with authenticated request
-//	userID := claim.Subject
-func (at *AccessTokenService) VerifyAccessToken(token string) (*modelAuth.Claim, error) {
-	t, err := jwt.ParseWithClaims(token, &modelAuth.Claim{}, func(token *jwt.Token) (any, error) {
-		return []byte(at.config.JWTSecret), nil
-	}, jwt.WithLeeway(5*time.Second))
+// Every error is an ErrInvalidToken. It is a jwt.ErrTokenExpired too when the
+// token is right but for its expiry: the client can refresh its session.
+// The scope is up to the caller (Claim.HasScope).
+func (s *AccessTokenService) VerifyAccessToken(token string) (*modelAuth.Claim, error) {
+	claim := &modelAuth.Claim{}
+	_, err := s.parser.ParseWithClaims(token, claim, func(*jwt.Token) (any, error) { return s.secret, nil })
 
-	if err != nil {
-		// Specific case if the token is expired (to check if refresh is possible)
-		if errors.Is(err, jwt.ErrTokenExpired) {
-			return t.Claims.(*modelAuth.Claim), jwt.ErrTokenExpired
+	expired := errors.Is(err, jwt.ErrTokenExpired)
+	if err != nil && !expired {
+		return nil, fmt.Errorf("%w: %w", ErrInvalidToken, err)
+	}
+	// A token that is expired can have other faults: they come first.
+	for _, fault := range []error{jwt.ErrTokenInvalidIssuer, jwt.ErrTokenInvalidAudience, jwt.ErrTokenNotValidYet, jwt.ErrTokenUsedBeforeIssued, jwt.ErrTokenRequiredClaimMissing} {
+		if errors.Is(err, fault) {
+			return nil, fmt.Errorf("%w: %w", ErrInvalidToken, fault)
 		}
-		return nil, err
 	}
-
-	if claim, ok := t.Claims.(*modelAuth.Claim); ok && t.Valid {
-		return claim, nil
+	switch {
+	case claim.KeyType != modelAuth.KeyTypeAccess:
+		return nil, fmt.Errorf("%w: not an access token", ErrInvalidToken)
+	case claim.Subject == "":
+		return nil, fmt.Errorf("%w: no subject", ErrInvalidToken)
+	case s.audience == "" && len(claim.Audience) > 0:
+		return nil, fmt.Errorf("%w: %w", ErrInvalidToken, jwt.ErrTokenInvalidAudience)
+	case expired:
+		return nil, fmt.Errorf("%w: %w", ErrInvalidToken, jwt.ErrTokenExpired)
 	}
-
-	return nil, fmt.Errorf("invalid token claim")
+	return claim, nil
 }
