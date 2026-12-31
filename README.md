@@ -88,12 +88,23 @@ old, err := refresh.ConsumeRefreshToken(ctx, userID, token)
 if errors.Is(err, service.ErrInvalidToken) {
 	// sign in again
 }
+token, err = refresh.ReplaceRefreshToken(ctx, userID, old, old.Data)
 
 sessions, err := refresh.ListRefreshTokens(ctx, userID)       // ID, Data, ExpiresAt
 err = refresh.RevokeRefreshTokenByID(ctx, userID, sessions[0].ID)
 err = refresh.RevokeRefreshToken(ctx, token, userID)          // sign out
 err = refresh.RevokeAllUserRefreshTokens(ctx, userID)         // sign out everywhere
 ```
+
+Signing out everywhere also refuses the token of a rotation under way, as `ReplaceRefreshToken` then fails with `ErrInvalidToken`. To get the same for a sign-in, read the generation before what you check:
+
+```go
+generation, err := refresh.RefreshGeneration(ctx, userID)
+// then read the password hash and compare it
+token, err := refresh.CreateRefreshTokenAt(ctx, userID, generation, nil)
+```
+
+After a password change, save the new password and then revoke, so that a sign-in with the old one opens no session.
 
 `VerifyRefreshToken` reads a token and leaves it valid. The services need the user ID with the token: send both to the client, e.g. `<user ID>.<token>`.
 
@@ -152,11 +163,12 @@ ok = validation.NewEmailValidation().IsValidEmail(email)
 
 | Key | Value |
 |---|---|
-| `<prefix>refresh:<user ID>:<SHA-256 of the token>` | the data of the token |
+| `<prefix>refresh:<user ID>:<SHA-256 of the token>` | hash: the data and the generation of the token |
+| `<prefix>refresh_generation`, `<prefix>refresh_generation:<user ID>` | changed to revoke every token |
 | `<prefix>password_reset:<user ID>` | SHA-256 of the token |
 | `<prefix>otp:<user ID>` | hash: bcrypt of the code, number of attempts |
 
-Each key expires with its token.
+Each key expires with its token, a generation with the last token created in it.
 
 ## Development
 

@@ -1,6 +1,8 @@
 package service
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"strings"
 	"testing"
 	"time"
@@ -196,7 +198,101 @@ func TestRevokeAllUserRefreshTokens(t *testing.T) {
 	assertRefresh(t, s, "2", others["2"], true)
 
 	require.NoError(t, s.RevokeAllRefreshTokens(t.Context()))
-	assert.Empty(t, dumpRedis(t))
+	for userID, token := range others {
+		assertRefresh(t, s, userID, token, false)
+	}
+	assert.NotContains(t, dumpRedis(t), "refresh:")
+}
+
+// A rotation or a sign-in under way while the tokens are revoked must not leave
+// a valid token behind.
+func TestRevokeAllDuringRotation(t *testing.T) {
+	revocations := map[string]func(*service.RefreshTokenService) error{
+		"user":     func(s *service.RefreshTokenService) error { return s.RevokeAllUserRefreshTokens(t.Context(), "1") },
+		"everyone": func(s *service.RefreshTokenService) error { return s.RevokeAllRefreshTokens(t.Context()) },
+	}
+	for name, revoke := range revocations {
+		t.Run(name, func(t *testing.T) {
+			s := newRefreshService(t, nil)
+			generation, err := s.RefreshGeneration(t.Context(), "1")
+			require.NoError(t, err)
+			old, err := s.ConsumeRefreshToken(t.Context(), "1", createRefresh(t, s, "1"))
+			require.NoError(t, err)
+
+			require.NoError(t, revoke(s))
+			_, err = s.ReplaceRefreshToken(t.Context(), "1", old, nil)
+			require.ErrorIs(t, err, service.ErrInvalidToken)
+			_, err = s.CreateRefreshTokenAt(t.Context(), "1", generation, nil)
+			require.ErrorIs(t, err, service.ErrInvalidToken)
+
+			// The user signs in again, and rotates.
+			generation, err = s.RefreshGeneration(t.Context(), "1")
+			require.NoError(t, err)
+			token, err := s.CreateRefreshTokenAt(t.Context(), "1", generation, []byte("phone"))
+			require.NoError(t, err)
+			old, err = s.ConsumeRefreshToken(t.Context(), "1", token)
+			require.NoError(t, err)
+			token, err = s.ReplaceRefreshToken(t.Context(), "1", old, old.Data)
+			require.NoError(t, err)
+			got, err := s.VerifyRefreshToken(t.Context(), "1", token)
+			require.NoError(t, err)
+			assert.Equal(t, "phone", string(got.Data))
+		})
+	}
+}
+
+// The tokens are refused from the start of the revocation, even when their
+// deletion fails or misses one.
+func TestRevokeAllBeforeDeletion(t *testing.T) {
+	s := newRefreshService(t, nil)
+	token := createRefresh(t, s, "1")
+	other := createRefresh(t, s, "2")
+	broken, err := service.NewRefreshTokenService(hookedDB(t, failOn("scan")), testConfig())
+	require.NoError(t, err)
+
+	require.ErrorIs(t, broken.RevokeAllUserRefreshTokens(t.Context(), "1"), errRedis)
+	assertRefresh(t, s, "1", token, false)
+	assertRefresh(t, s, "2", other, true)
+	list, err := s.ListRefreshTokens(t.Context(), "1")
+	require.NoError(t, err)
+	assert.Empty(t, list)
+
+	require.ErrorIs(t, broken.RevokeAllRefreshTokens(t.Context()), errRedis)
+	assertRefresh(t, s, "2", other, false)
+}
+
+// The generation lives as long as the tokens created in it.
+func TestRefreshGenerationOutlivesTokens(t *testing.T) {
+	s := newRefreshService(t, nil)
+	short, err := service.NewRefreshTokenService(redisDB, lib.Config{RefreshTokenTTL: time.Hour})
+	require.NoError(t, err)
+	require.NoError(t, short.RevokeAllRefreshTokens(t.Context()))
+	require.NoError(t, short.RevokeAllUserRefreshTokens(t.Context(), "1"))
+	createRefresh(t, s, "1")
+	createRefresh(t, short, "1") // does not shorten it
+	for _, key := range []string{"refresh_generation", "refresh_generation:1"} {
+		assert.Greater(t, redisDB.PTTL(t.Context(), key).Val(), 23*time.Hour, key)
+	}
+}
+
+// The tokens of v5.0 are Redis strings: they stay valid until they are revoked.
+func TestRefreshTokenOfV50(t *testing.T) {
+	s := newRefreshService(t, nil)
+	set := func(token string) {
+		sum := sha256.Sum256([]byte(token))
+		require.NoError(t, redisDB.Set(t.Context(), "refresh:1:"+hex.EncodeToString(sum[:]), "phone", time.Hour).Err())
+	}
+	set("old")
+	old, err := s.ConsumeRefreshToken(t.Context(), "1", "old")
+	require.NoError(t, err)
+	assert.Equal(t, "phone", string(old.Data))
+	assertRefresh(t, s, "1", "old", false)
+	_, err = s.ReplaceRefreshToken(t.Context(), "1", old, old.Data)
+	require.NoError(t, err)
+
+	require.NoError(t, s.RevokeAllUserRefreshTokens(t.Context(), "1"))
+	set("missed by the deletion")
+	assertRefresh(t, s, "1", "missed by the deletion", false)
 }
 
 func TestRefreshTokenErrors(t *testing.T) {
@@ -207,6 +303,18 @@ func TestRefreshTokenErrors(t *testing.T) {
 	calls := map[string]func(s *service.RefreshTokenService, userID string) error{
 		"create": func(s *service.RefreshTokenService, u string) error {
 			_, err := s.CreateRefreshToken(t.Context(), u)
+			return err
+		},
+		"create at": func(s *service.RefreshTokenService, u string) error {
+			_, err := s.CreateRefreshTokenAt(t.Context(), u, "", nil)
+			return err
+		},
+		"replace": func(s *service.RefreshTokenService, u string) error {
+			_, err := s.ReplaceRefreshToken(t.Context(), u, service.RefreshToken{}, nil)
+			return err
+		},
+		"generation": func(s *service.RefreshTokenService, u string) error {
+			_, err := s.RefreshGeneration(t.Context(), u)
 			return err
 		},
 		"verify": func(s *service.RefreshTokenService, u string) error {
