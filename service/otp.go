@@ -22,7 +22,20 @@ var (
 	// MaxOTPAttempts times: even the right one is refused, and the user needs
 	// a new one.
 	ErrTooManyOTPAttempts = errors.New("too many one-time password attempts")
+	// ErrTooManyOTPs is returned to a user who already got OTPLimit one-time
+	// passwords in OTPLimitWindow. The last one stays valid.
+	ErrTooManyOTPs = errors.New("too many one-time passwords")
 )
+
+// otpCount counts a one-time password created. The first one starts the window,
+// and the next ones do not extend it.
+var otpCount = redis.NewScript(`
+local count = redis.call('INCR', KEYS[1])
+if count == 1 then
+	redis.call('PEXPIRE', KEYS[1], ARGV[1])
+end
+return count
+`)
 
 // otpAttempt counts an attempt and returns the hash to compare. The attempt is
 // counted before the comparison, so that simultaneous attempts cannot exceed
@@ -52,14 +65,18 @@ return 0
 // It is stored under "<KeyPrefix>otp:<user ID>", a Redis hash with the bcrypt
 // hash of the code and the number of attempts.
 type OTPService struct {
-	db     *redis.Client
-	prefix string
-	ttl    time.Duration
-	hasher lib.PasswordHashInterface
-	format *validation.OTPValidation
+	db          *redis.Client
+	prefix      string
+	countPrefix string
+	ttl         time.Duration
+	limit       int
+	limitWindow time.Duration
+	hasher      lib.PasswordHashInterface
+	format      *validation.OTPValidation
 }
 
-// NewOTPService returns an OTPService. It needs OTPTTL, and uses KeyPrefix.
+// NewOTPService returns an OTPService. It needs OTPTTL, and uses KeyPrefix,
+// OTPLimit and OTPLimitWindow.
 func NewOTPService(db *redis.Client, config lib.Config) (*OTPService, error) {
 	return NewOTPServiceWithHasher(db, config, lib.NewPasswordHash())
 }
@@ -73,23 +90,39 @@ func NewOTPServiceWithHasher(db *redis.Client, config lib.Config, hasher lib.Pas
 	if config.OTPTTL <= 0 {
 		return nil, errors.New("one-time password ttl is not positive")
 	}
+	if config.OTPLimit < 0 || config.OTPLimitWindow < 0 || (config.OTPLimit > 0) != (config.OTPLimitWindow > 0) {
+		return nil, errors.New("one-time password limit and window do not go together")
+	}
 	if hasher == nil {
 		return nil, errors.New("hasher is nil")
 	}
 	return &OTPService{
-		db:     db,
-		prefix: config.KeyPrefix + "otp:",
-		ttl:    config.OTPTTL,
-		hasher: hasher,
-		format: validation.NewOTPValidation(),
+		db:          db,
+		prefix:      config.KeyPrefix + "otp:",
+		countPrefix: config.KeyPrefix + "otp_count:",
+		ttl:         config.OTPTTL,
+		limit:       config.OTPLimit,
+		limitWindow: config.OTPLimitWindow,
+		hasher:      hasher,
+		format:      validation.NewOTPValidation(),
 	}, nil
 }
 
 // CreateOTP creates the one-time password of userID. Limit how often a user can
-// ask for one: each comes with MaxOTPAttempts new attempts.
+// ask for one, with OTPLimit or in the application: each comes with
+// MaxOTPAttempts new attempts. Above OTPLimit, it fails with ErrTooManyOTPs.
 func (s *OTPService) CreateOTP(ctx context.Context, userID string) (string, error) {
 	if userID == "" {
 		return "", ErrInvalidUserID
+	}
+	if s.limit > 0 {
+		count, err := otpCount.Run(ctx, s.db, []string{s.countPrefix + userID}, s.limitWindow.Milliseconds()).Int()
+		if err != nil {
+			return "", fmt.Errorf("count one-time passwords: %w", err)
+		}
+		if count > s.limit {
+			return "", ErrTooManyOTPs
+		}
 	}
 	otp, err := lib.GenerateOTP()
 	if err != nil {

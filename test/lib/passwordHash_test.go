@@ -2,6 +2,7 @@ package lib
 
 import (
 	"testing"
+	"time"
 
 	"github.com/bcetienne/tools-go-token/v5/lib"
 	"golang.org/x/crypto/bcrypt"
@@ -119,6 +120,25 @@ func Test_Lib_PasswordHash_CheckHash_Fail_EmptyPassword(t *testing.T) {
 	})
 }
 
+// An unknown account (no hash) must take as long as a wrong password.
+func Test_Lib_PasswordHash_CheckHash_EmptyHashTakesAsLong(t *testing.T) {
+	passwordHash := lib.NewPasswordHashWithCost(10)
+	hash, err := passwordHash.Hash("SecurePassw0rd!")
+	if err != nil {
+		t.Fatal(err)
+	}
+	measure := func(hash string) time.Duration {
+		start := time.Now()
+		if passwordHash.CheckHash("BadPassw0rd!", hash) {
+			t.Fatal("wrong password accepted")
+		}
+		return time.Since(start)
+	}
+	if wrong, unknown := measure(hash), measure(""); unknown < wrong/4 {
+		t.Fatalf("empty hash checked in %s, a wrong password in %s", unknown, wrong)
+	}
+}
+
 func Test_Lib_PasswordHash_Cost(t *testing.T) {
 	tests := map[string]struct {
 		hasher *lib.PasswordHash
@@ -127,6 +147,7 @@ func Test_Lib_PasswordHash_Cost(t *testing.T) {
 		"default":     {lib.NewPasswordHash(), 14},
 		"zero value":  {&lib.PasswordHash{}, 14},
 		"custom cost": {lib.NewPasswordHashWithCost(5), 5},
+		"too low":     {lib.NewPasswordHashWithCost(3), 14},
 	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {

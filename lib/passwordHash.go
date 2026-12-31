@@ -2,6 +2,7 @@ package lib
 
 import (
 	"fmt"
+	"strings"
 
 	"golang.org/x/crypto/bcrypt"
 )
@@ -33,7 +34,8 @@ func NewPasswordHash() *PasswordHash {
 // NewPasswordHashWithCost creates a new password hasher instance with a custom
 // cost factor. Use lower cost values (e.g., 4-6) for testing environments to
 // improve test performance. Production environments should use the default cost
-// of 14 via NewPasswordHash().
+// of 14 via NewPasswordHash(). A cost under 4, the minimum of bcrypt, gives the
+// default.
 //
 // Cost factor guidelines:
 //   - 4-6: Fast, suitable for testing (completes in milliseconds)
@@ -53,14 +55,17 @@ func (ph *PasswordHash) Hash(password string) (string, error) {
 	if len(password) == 0 {
 		return "", fmt.Errorf("empty password")
 	}
-	cost := ph.cost
-	if cost == 0 {
-		// PasswordHash{} built without a constructor: bcrypt would silently
-		// fall back to its own, weaker, default.
-		cost = defaultPasswordCost
-	}
-	bytes, err := bcrypt.GenerateFromPassword([]byte(password), cost)
+	bytes, err := bcrypt.GenerateFromPassword([]byte(password), ph.usedCost())
 	return string(bytes), err
+}
+
+// usedCost is the cost, or the default when it is missing (PasswordHash{}) or
+// too low: bcrypt would silently fall back to its own, weaker, default.
+func (ph *PasswordHash) usedCost() int {
+	if ph.cost < bcrypt.MinCost {
+		return defaultPasswordCost
+	}
+	return ph.cost
 }
 
 // CheckHash verifies whether the provided password matches the given bcrypt hash.
@@ -68,9 +73,17 @@ func (ph *PasswordHash) Hash(password string) (string, error) {
 // invalid hashes and returns false for any verification failure.
 //
 // Returns true if the password matches the hash, false otherwise.
-// Empty passwords or hashes always return false.
+// Empty passwords or hashes always return false. An empty hash takes as long as
+// a wrong password: give one for an unknown account, so that the time of the
+// answer does not tell that it does not exist.
 func (ph *PasswordHash) CheckHash(password, hash string) bool {
-	if len(password) == 0 || len(hash) == 0 {
+	if len(password) == 0 {
+		return false
+	}
+	if len(hash) == 0 {
+		// Well-formed, of the right cost, and the hash of nothing known.
+		dummy := fmt.Sprintf("$2a$%02d$%s", ph.usedCost(), strings.Repeat(".", 53))
+		_ = bcrypt.CompareHashAndPassword([]byte(dummy), []byte(password))
 		return false
 	}
 	err := bcrypt.CompareHashAndPassword([]byte(hash), []byte(password))
