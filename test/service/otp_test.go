@@ -43,6 +43,15 @@ func TestNewOTPServiceInvalidConfig(t *testing.T) {
 	require.Error(t, err)
 	_, err = service.NewOTPService(redisDB, lib.Config{})
 	require.Error(t, err)
+	for _, config := range []lib.Config{
+		{OTPTTL: time.Hour, OTPLimit: 3},
+		{OTPTTL: time.Hour, OTPLimitWindow: time.Hour},
+		{OTPTTL: time.Hour, OTPLimit: -1, OTPLimitWindow: time.Hour},
+		{OTPTTL: time.Hour, OTPLimitWindow: -time.Hour},
+	} {
+		_, err = service.NewOTPService(redisDB, config)
+		require.Error(t, err)
+	}
 	_, err = service.NewOTPServiceWithHasher(redisDB, testConfig(), nil)
 	require.Error(t, err)
 	_, err = service.NewOTPService(redisDB, testConfig())
@@ -90,6 +99,30 @@ func TestOTPAttempts(t *testing.T) {
 	// A new code comes with new attempts.
 	otp = createOTP(t, s, "1")
 	require.NoError(t, s.VerifyOTP(t.Context(), "1", otp))
+}
+
+func TestOTPLimit(t *testing.T) {
+	limit := func(c *lib.Config) { c.OTPLimit, c.OTPLimitWindow = 3, 500*time.Millisecond }
+	s := newOTPService(t, limit)
+	assert.Equal(t, 3, countSuccesses(10, func() error { _, err := s.CreateOTP(t.Context(), "1"); return err }))
+	_, err := s.CreateOTP(t.Context(), "1")
+	require.ErrorIs(t, err, service.ErrTooManyOTPs)
+	createOTP(t, s, "2") // another user
+
+	time.Sleep(550 * time.Millisecond) // the refused calls did not extend it
+	createOTP(t, s, "1")
+	createOTP(t, s, "1")
+	otp := createOTP(t, s, "1")
+	_, err = s.CreateOTP(t.Context(), "1")
+	require.ErrorIs(t, err, service.ErrTooManyOTPs)
+	require.NoError(t, s.VerifyOTP(t.Context(), "1", otp)) // the last one stays valid
+
+	config := testConfig()
+	limit(&config)
+	broken, err := service.NewOTPServiceWithHasher(hookedDB(t, failOn("evalsha")), config, lib.NewPasswordHashWithCost(bcrypt.MinCost))
+	require.NoError(t, err)
+	_, err = broken.CreateOTP(t.Context(), "1")
+	require.ErrorIs(t, err, errRedis)
 }
 
 // countingHasher counts the codes compared.

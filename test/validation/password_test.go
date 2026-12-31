@@ -1,9 +1,12 @@
 package validation
 
 import (
+	"strings"
 	"testing"
 
+	"github.com/bcetienne/tools-go-token/v5/lib"
 	"github.com/bcetienne/tools-go-token/v5/validation"
+	"golang.org/x/crypto/bcrypt"
 )
 
 func Test_Validation_Password_Lowercase(t *testing.T) {
@@ -165,4 +168,18 @@ func Test_Validation_Password_TableDriven(t *testing.T) {
 		})
 	}
 
+}
+
+func Test_Validation_Password_MaxLength(t *testing.T) {
+	passwordValidation := validation.NewPasswordValidation()
+	longest := "Passw0rd" + strings.Repeat("!", validation.MaxPasswordLength-8)
+	if !passwordValidation.IsPasswordStrengthEnough(longest) {
+		t.Fatalf("%d bytes refused", len(longest))
+	}
+	if passwordValidation.IsPasswordStrengthEnough(longest + "!") {
+		t.Fatalf("%d bytes accepted", len(longest)+1)
+	}
+	if hash, err := lib.NewPasswordHashWithCost(bcrypt.MinCost).Hash(longest); err != nil || hash == "" {
+		t.Fatalf("longest password not hashed: %v", err)
+	}
 }

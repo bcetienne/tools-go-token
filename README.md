@@ -36,8 +36,10 @@ rdb := redis.NewClient(&redis.Options{Addr: "localhost:6379"})
 | `Issuer`, `JWTSecret`, `AccessTokenTTL` | access tokens | required |
 | `Audience` | access tokens | optional |
 | `RefreshTokenTTL` | refresh tokens | required |
+| `RefreshTokenMaxLifetime`, `RefreshTokenReuseGrace` | refresh tokens | optional |
 | `PasswordResetTTL` | password reset tokens | required |
 | `OTPTTL` | one-time passwords | required |
+| `OTPLimit`, `OTPLimitWindow` | one-time passwords | optional, together |
 | `KeyPrefix` | everything in Redis | optional |
 
 There are no default values: a constructor fails without a field it requires.
@@ -96,6 +98,8 @@ err = refresh.RevokeRefreshToken(ctx, token, userID)          // sign out
 err = refresh.RevokeAllUserRefreshTokens(ctx, userID)         // sign out everywhere
 ```
 
+The tokens that replace each other are one session. Using a token twice means that someone else may have it: `ConsumeRefreshToken` fails with `ErrRefreshTokenReused` (an `ErrInvalidToken` too) and revokes the session. `RefreshTokenReuseGrace` leaves a few seconds to a client that sends a token twice by accident, and `RefreshTokenMaxLifetime` ends a session however often its token is replaced.
+
 Signing out everywhere also refuses the token of a rotation under way, as `ReplaceRefreshToken` then fails with `ErrInvalidToken`. To get the same for a sign-in, read the generation before what you check:
 
 ```go
@@ -133,7 +137,7 @@ case errors.Is(err, service.ErrInvalidOTP):
 }
 ```
 
-Limit how often a user can ask for a code: each one comes with new attempts.
+Limit how often a user can ask for a code, since each one comes with new attempts: `OTPLimit: 5, OTPLimitWindow: time.Hour` makes `CreateOTP` fail with `ErrTooManyOTPs` after 5 codes in an hour.
 
 ### Two kinds of tokens in one application
 
@@ -151,7 +155,7 @@ mcpConfig.KeyPrefix = "mcp:"
 ```go
 hasher := lib.NewPasswordHash() // bcrypt, cost 14
 hash, err := hasher.Hash(password)
-ok := hasher.CheckHash(password, hash)
+ok := hasher.CheckHash(password, hash) // for an unknown account, give "" as the hash
 
 passwords := validation.NewPasswordValidation()
 passwords.SetMinLength(12)
@@ -163,9 +167,12 @@ ok = validation.NewEmailValidation().IsValidEmail(email)
 
 | Key | Value |
 |---|---|
-| `<prefix>refresh:<user ID>:<SHA-256 of the token>` | hash: the data and the generation of the token |
+| `<prefix>refresh:<user ID>:<SHA-256 of the token>` | hash: the data, the generation, the session and the creation of the token |
 | `<prefix>refresh_generation`, `<prefix>refresh_generation:<user ID>` | changed to revoke every token |
+| `<prefix>refresh_family:<user ID>:<SHA-256 of the first token>` | start of a session |
+| `<prefix>refresh_used:<user ID>:<SHA-256 of the token>` | hash: a token already used and its session |
 | `<prefix>password_reset:<user ID>` | SHA-256 of the token |
+| `<prefix>otp_count:<user ID>` | one-time passwords created in the window |
 | `<prefix>otp:<user ID>` | hash: bcrypt of the code, number of attempts |
 
 Each key expires with its token, a generation with the last token created in it.

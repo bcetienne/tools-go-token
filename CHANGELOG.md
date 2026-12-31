@@ -10,19 +10,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Security
 
 - Revoking every refresh token (`RevokeAllUserRefreshTokens`, `RevokeAllRefreshTokens`) takes effect in one step. Before, a token being exchanged for a new one at the same moment could leave a valid token behind
+- Using a refresh token twice revokes the session it belongs to, that is the tokens created from it with `ReplaceRefreshToken`. `ConsumeRefreshToken` then fails with `ErrRefreshTokenReused`, which is an `ErrInvalidToken` too
+- `RevokeRefreshToken` and `RevokeRefreshTokenByID` revoke the session: a token being replaced at the same moment does not survive
+- `CheckHash` takes as long for an empty hash as for a wrong password: the time of the answer does not tell that an account does not exist
+- `NewPasswordHashWithCost` with a cost under 4 gives the default cost, 14. bcrypt silently gave 10
 
 **To do in the application**, the new version alone is not enough:
 
 - Exchange a token with `ConsumeRefreshToken` then `ReplaceRefreshToken`, instead of `CreateRefreshToken`
 - When something is checked before a token is created, such as a password, read `RefreshGeneration` before it and create the token with `CreateRefreshTokenAt`
+- Set `RefreshTokenReuseGrace` (a few seconds) if a client can send the same token twice by accident
+- Set `OTPLimit` and `OTPLimitWindow`, unless the application already limits how often a user can ask for a code
 
 ### Added
 
-- `ReplaceRefreshToken`, `RefreshGeneration`, `CreateRefreshTokenAt`
+- Refresh tokens: `ReplaceRefreshToken`, `RefreshGeneration`, `CreateRefreshTokenAt`, `RefreshToken.CreatedAt`, `RefreshToken.StartedAt`
+- `Config.RefreshTokenMaxLifetime`: how long a session can last, however often its token is replaced
+- `Config.RefreshTokenReuseGrace`
+- `Config.OTPLimit` and `Config.OTPLimitWindow`: how many one-time passwords a user can get, `ErrTooManyOTPs` above
+- `validation.MaxPasswordLength` and `PasswordHasMaxLength`
 
 ### Changed
 
-- A refresh token is a Redis hash instead of a string. The tokens of v5.0 stay valid. Going back to v5.0 signs out the users who signed in since the upgrade: v5.0 fails to read their tokens (`WRONGTYPE`)
+- `IsPasswordStrengthEnough` refuses a password over 72 bytes, which `Hash` could not hash
+- A refresh token is a Redis hash instead of a string. The tokens of v5.0 stay valid, and join a session when they are replaced. Going back to v5.0 signs out the users who signed in or refreshed since the upgrade: v5.0 fails to read their tokens (`WRONGTYPE`)
 
 ## [5.0.0] - 2026-12-31
 

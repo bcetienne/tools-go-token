@@ -16,6 +16,10 @@ type PasswordValidation struct {
 	specialCharRegex  *regexp.Regexp
 }
 
+// MaxPasswordLength is the longest password, in bytes: bcrypt refuses more. An
+// accented letter takes two, an emoji four.
+const MaxPasswordLength = 72
+
 // PasswordValidationInterface defines the complete validation contract,
 // enabling dependency injection and testing scenarios.
 type PasswordValidationInterface interface {
@@ -94,6 +98,12 @@ func (pv *PasswordValidation) PasswordHasMinLength(password string) bool {
 	return len(password) >= pv.minLength
 }
 
+// PasswordHasMaxLength validates that the password has MaxPasswordLength bytes
+// at most.
+func (pv *PasswordValidation) PasswordHasMaxLength(password string) bool {
+	return len(password) <= MaxPasswordLength
+}
+
 // PasswordContainsUnauthorizedWord checks if the password exactly matches
 // any blacklisted word in the unauthorized words list.
 // Returns true if the password is found in the blacklist.
@@ -110,7 +120,7 @@ func (pv *PasswordValidation) PasswordContainsUnauthorizedWord(password string) 
 //   - Contains uppercase letters
 //   - Contains digits
 //   - Contains special characters
-//   - Meets minimum length
+//   - Meets minimum length, and fits in MaxPasswordLength
 //   - Not found in unauthorized words list
 //
 // Returns true if the password passes all validation rules.
@@ -120,5 +130,6 @@ func (pv *PasswordValidation) IsPasswordStrengthEnough(password string) bool {
 		pv.PasswordContainsDigit(password) &&
 		pv.PasswordContainsSpecialChar(password) &&
 		!pv.PasswordContainsUnauthorizedWord(password) &&
-		pv.PasswordHasMinLength(password)
+		pv.PasswordHasMinLength(password) &&
+		pv.PasswordHasMaxLength(password)
 }

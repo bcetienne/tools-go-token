@@ -45,8 +45,14 @@ func assertRefresh(t *testing.T, s *service.RefreshTokenService, userID, token s
 func TestNewRefreshTokenServiceInvalidConfig(t *testing.T) {
 	_, err := service.NewRefreshTokenService(nil, testConfig())
 	require.Error(t, err)
-	_, err = service.NewRefreshTokenService(redisDB, lib.Config{})
-	require.Error(t, err)
+	for _, config := range []lib.Config{
+		{},
+		{RefreshTokenTTL: time.Hour, RefreshTokenMaxLifetime: -1},
+		{RefreshTokenTTL: time.Hour, RefreshTokenReuseGrace: -1},
+	} {
+		_, err = service.NewRefreshTokenService(redisDB, config)
+		require.Error(t, err)
+	}
 }
 
 func TestRefreshToken(t *testing.T) {
@@ -261,6 +267,126 @@ func TestRevokeAllBeforeDeletion(t *testing.T) {
 	assertRefresh(t, s, "2", other, false)
 }
 
+// rotate exchanges a token for a new one.
+func rotate(t *testing.T, s *service.RefreshTokenService, userID, token string) string {
+	t.Helper()
+	old, err := s.ConsumeRefreshToken(t.Context(), userID, token)
+	require.NoError(t, err)
+	next, err := s.ReplaceRefreshToken(t.Context(), userID, old, old.Data)
+	require.NoError(t, err)
+	return next
+}
+
+func TestRefreshTokenReused(t *testing.T) {
+	s := newRefreshService(t, nil)
+	first := createRefresh(t, s, "1")
+	other := createRefresh(t, s, "1")
+	second := rotate(t, s, "1", first)
+	third := rotate(t, s, "1", second)
+
+	// Reading is not using.
+	assertRefresh(t, s, "1", first, false)
+	assertRefresh(t, s, "1", third, true)
+
+	_, err := s.ConsumeRefreshToken(t.Context(), "1", first)
+	require.ErrorIs(t, err, service.ErrRefreshTokenReused)
+	require.ErrorIs(t, err, service.ErrInvalidToken)
+	assertRefresh(t, s, "1", third, false)
+	assertRefresh(t, s, "1", other, true) // another session
+	list, err := s.ListRefreshTokens(t.Context(), "1")
+	require.NoError(t, err)
+	assert.Len(t, list, 1)
+
+	// Reported once.
+	for _, token := range []string{first, second, third} {
+		_, err = s.ConsumeRefreshToken(t.Context(), "1", token)
+		require.ErrorIs(t, err, service.ErrInvalidToken)
+		require.NotErrorIs(t, err, service.ErrRefreshTokenReused)
+	}
+}
+
+// The session is revoked while the other holder of the token is getting the
+// next one.
+func TestRefreshTokenReusedDuringRotation(t *testing.T) {
+	s := newRefreshService(t, nil)
+	token := createRefresh(t, s, "1")
+	old, err := s.ConsumeRefreshToken(t.Context(), "1", token)
+	require.NoError(t, err)
+	_, err = s.ConsumeRefreshToken(t.Context(), "1", token)
+	require.ErrorIs(t, err, service.ErrRefreshTokenReused)
+	_, err = s.ReplaceRefreshToken(t.Context(), "1", old, nil)
+	require.ErrorIs(t, err, service.ErrInvalidToken)
+}
+
+func TestRefreshTokenReuseGrace(t *testing.T) {
+	s := newRefreshService(t, func(c *lib.Config) { c.RefreshTokenReuseGrace = 300 * time.Millisecond })
+	first := createRefresh(t, s, "1")
+	second := rotate(t, s, "1", first)
+
+	_, err := s.ConsumeRefreshToken(t.Context(), "1", first)
+	require.ErrorIs(t, err, service.ErrInvalidToken)
+	require.NotErrorIs(t, err, service.ErrRefreshTokenReused)
+	assertRefresh(t, s, "1", second, true)
+
+	time.Sleep(350 * time.Millisecond)
+	_, err = s.ConsumeRefreshToken(t.Context(), "1", first)
+	require.ErrorIs(t, err, service.ErrRefreshTokenReused)
+	assertRefresh(t, s, "1", second, false)
+}
+
+// After signing out everywhere, an old token says nothing about a theft.
+func TestRefreshTokenReusedAfterRevokeAll(t *testing.T) {
+	s := newRefreshService(t, nil)
+	first := createRefresh(t, s, "1")
+	rotate(t, s, "1", first)
+	require.NoError(t, s.RevokeAllUserRefreshTokens(t.Context(), "1"))
+	_, err := s.ConsumeRefreshToken(t.Context(), "1", first)
+	require.ErrorIs(t, err, service.ErrInvalidToken)
+	require.NotErrorIs(t, err, service.ErrRefreshTokenReused)
+}
+
+func TestRefreshTokenMaxLifetime(t *testing.T) {
+	const lifetime = 500 * time.Millisecond
+	s := newRefreshService(t, func(c *lib.Config) { c.RefreshTokenMaxLifetime = lifetime })
+	token := createRefresh(t, s, "1")
+	started, err := s.VerifyRefreshToken(t.Context(), "1", token)
+	require.NoError(t, err)
+	assert.WithinDuration(t, time.Now(), started.StartedAt, 5*time.Second)
+	assert.Equal(t, started.StartedAt, started.CreatedAt)
+
+	time.Sleep(50 * time.Millisecond)
+	token = rotate(t, s, "1", token)
+	got, err := s.VerifyRefreshToken(t.Context(), "1", token)
+	require.NoError(t, err)
+	assert.Equal(t, started.StartedAt, got.StartedAt)
+	assert.True(t, got.CreatedAt.After(got.StartedAt))
+	assert.WithinDuration(t, started.StartedAt.Add(lifetime), got.ExpiresAt, 40*time.Millisecond)
+
+	// Consumed before the end, replaced after it.
+	old, err := s.ConsumeRefreshToken(t.Context(), "1", token)
+	require.NoError(t, err)
+	time.Sleep(lifetime)
+	_, err = s.ReplaceRefreshToken(t.Context(), "1", old, nil)
+	require.ErrorIs(t, err, service.ErrInvalidToken)
+}
+
+// Signing out during a rotation, or with a token already replaced, ends the
+// session.
+func TestRevokeRefreshTokenAlreadyUsed(t *testing.T) {
+	s := newRefreshService(t, nil)
+	first := createRefresh(t, s, "1")
+	second := rotate(t, s, "1", first)
+	require.NoError(t, s.RevokeRefreshToken(t.Context(), first, "1"))
+	assertRefresh(t, s, "1", second, false)
+
+	token := createRefresh(t, s, "1")
+	old, err := s.ConsumeRefreshToken(t.Context(), "1", token)
+	require.NoError(t, err)
+	require.NoError(t, s.RevokeRefreshTokenByID(t.Context(), "1", old.ID))
+	_, err = s.ReplaceRefreshToken(t.Context(), "1", old, nil)
+	require.ErrorIs(t, err, service.ErrInvalidToken)
+}
+
 // The generation lives as long as the tokens created in it.
 func TestRefreshGenerationOutlivesTokens(t *testing.T) {
 	s := newRefreshService(t, nil)
@@ -287,8 +413,12 @@ func TestRefreshTokenOfV50(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "phone", string(old.Data))
 	assertRefresh(t, s, "1", "old", false)
-	_, err = s.ReplaceRefreshToken(t.Context(), "1", old, old.Data)
+	assert.Zero(t, old.StartedAt)
+	next, err := s.ReplaceRefreshToken(t.Context(), "1", old, old.Data)
 	require.NoError(t, err)
+	_, err = s.ConsumeRefreshToken(t.Context(), "1", "old")
+	require.ErrorIs(t, err, service.ErrRefreshTokenReused)
+	assertRefresh(t, s, "1", next, false)
 
 	require.NoError(t, s.RevokeAllUserRefreshTokens(t.Context(), "1"))
 	set("missed by the deletion")
