@@ -47,7 +47,8 @@ type OTPServiceInterface interface {
 	RevokeAllOTPs(ctx context.Context) error
 }
 
-// NewOTPService creates a new OTP service instance with Redis persistence.
+// NewOTPService creates a new OTP service instance with Redis persistence
+// using the default bcrypt hasher (cost factor 14).
 // Returns an error if the database client is nil or if OTPTTL is not configured.
 //
 // The service is initialized with:
@@ -55,7 +56,7 @@ type OTPServiceInterface interface {
 //   - Pre-parsed TTL duration for performance
 //
 // Parameters:
-//   - ctx: Context for initialization (uses Background if nil)
+//   - ctx: Unused, kept for compatibility
 //   - db: Redis client for OTP storage
 //   - config: Configuration containing OTPTTL
 //
@@ -70,15 +71,33 @@ type OTPServiceInterface interface {
 //	    log.Fatal(err)
 //	}
 func NewOTPService(ctx context.Context, db *redis.Client, config *lib.Config) (*OTPService, error) {
+	return NewOTPServiceWithHasher(ctx, db, config, nil)
+}
+
+// NewOTPServiceWithHasher creates a new OTP service instance with a custom hasher.
+// This is primarily useful for testing with a lower bcrypt cost factor to speed up tests.
+// If hasher is nil, uses the default hasher with cost factor 14.
+//
+// Parameters:
+//   - ctx: Unused, kept for compatibility
+//   - db: Redis client for OTP storage
+//   - config: Configuration containing OTPTTL
+//   - hasher: Custom password hasher (nil for default)
+//
+// Returns:
+//   - *OTPService: Initialized service ready for use
+//   - error: Configuration or database validation errors
+//
+// Example for testing:
+//
+//	hasher := lib.NewPasswordHashWithCost(4) // Fast for tests
+//	otpService, err := service.NewOTPServiceWithHasher(ctx, redisClient, config, hasher)
+func NewOTPServiceWithHasher(_ context.Context, db *redis.Client, config *lib.Config, hasher lib.PasswordHashInterface) (*OTPService, error) {
 	if db == nil {
 		return nil, errors.New("db is nil")
 	}
 	if config.OTPTTL == nil {
 		return nil, errors.New("one time password ttl is nil")
-	}
-
-	if ctx == nil {
-		ctx = context.Background()
 	}
 
 	// Parse duration once during initialization
@@ -87,10 +106,15 @@ func NewOTPService(ctx context.Context, db *redis.Client, config *lib.Config) (*
 		return nil, fmt.Errorf("invalid OTP TTL format: %w", err)
 	}
 
+	// Use default hasher if none provided
+	if hasher == nil {
+		hasher = lib.NewPasswordHash()
+	}
+
 	service := &OTPService{
 		db:       db,
 		config:   config,
-		hasher:   lib.NewPasswordHash(),
+		hasher:   hasher,
 		duration: duration,
 	}
 
@@ -320,8 +344,7 @@ func (otps *OTPService) RevokeAllOTPs(ctx context.Context) error {
 	}
 
 	keys := otps.db.Scan(ctx, 0, fmt.Sprintf("%s:*", redisStoreNameOTP), 0).Iterator()
-	for keys.Next(ctx) {
-		key := keys.Val()
+	for key := range keys.Vals(ctx) {
 		if err := otps.db.Del(ctx, key).Err(); err != nil {
 			return fmt.Errorf("failed to delete otp key %s : %w", key, err)
 		}
@@ -407,8 +430,7 @@ func (otps *OTPService) revokeAllAttempts(ctx context.Context) error {
 	}
 
 	keys := otps.db.Scan(ctx, 0, fmt.Sprintf("%s:*", redisStoreNameOTPAttempts), 0).Iterator()
-	for keys.Next(ctx) {
-		key := keys.Val()
+	for key := range keys.Vals(ctx) {
 		if err := otps.db.Del(ctx, key).Err(); err != nil {
 			return fmt.Errorf("failed to delete otp attempt key %s : %w", key, err)
 		}

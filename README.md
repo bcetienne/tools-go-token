@@ -71,7 +71,7 @@ See [CHANGELOG.md](CHANGELOG.md) for complete migration guide.
 
 ### Dependencies
 
-- Go 1.25+
+- Go 1.26+
 - Redis 6.0+
 
 ### Required Go modules:
@@ -619,23 +619,27 @@ Secure: Codes are hashed with bcrypt before storage (cost factor 14).
 The project includes comprehensive tests using:
 
 - **Unit tests**: All components have individual unit tests
-- **Integration tests**: Redis operations tested with TestContainers
+- **Integration tests**: Redis operations tested against a real Redis
 - **Table-Driven tests**: Multiple test cases per function
 - **Concurrent testing**: Multi-threaded operation validation
 
 ### Running tests
 
 ```bash
-# Run all tests (requires Docker for TestContainers)
+# The tests delete every token of this database: give a disposable Redis
+docker run -d --rm -p 6399:6379 redis:7-alpine
+export TEST_REDIS_URL=redis://localhost:6399/0
+
+# Run all tests
 go test ./...
 
 # Run tests with coverage
 go test -cover ./...
 
 # Run specific package tests
-go test ./validation
-go test ./service
-go test ./lib
+go test ./test/validation
+go test ./test/service
+go test ./test/lib
 
 # Run with verbose output
 go test -v ./...
@@ -767,7 +771,7 @@ redis-cli ping
 
 ```dockerfile
 # Dockerfile
-FROM golang:1.25-alpine AS builder
+FROM golang:1.26-alpine AS builder
 WORKDIR /app
 COPY go.mod go.sum ./
 RUN go mod download
@@ -841,11 +845,11 @@ cd tools-go-token
 # Install dependencies
 go mod tidy
 
-# Start Redis for local development
-docker run -d -p 6379:6379 redis:7-alpine
+# Start a disposable Redis for the tests
+docker run -d --rm -p 6399:6379 redis:7-alpine
 
 # Run tests
-go test ./...
+TEST_REDIS_URL=redis://localhost:6399/0 go test ./...
 
 # Check formatting
 go fmt ./...
@@ -863,7 +867,6 @@ This project is licensed under the MIT License - see the LICENSE file for detail
 - [golang-jwt/jwt](https://github.com/golang-jwt/jwt) - JWT implementation for Go
 - [redis/go-redis](https://github.com/redis/go-redis) - Redis client for Go
 - [golang.org/x/crypto](https://golang.org/x/crypto) - Extended cryptography packages
-- [TestContainers](https://testcontainers.org/) - Integration testing with real dependencies
 
 ---
 

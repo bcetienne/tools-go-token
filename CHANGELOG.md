@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- `lib.NewPasswordHashWithCost` and `service.NewOTPServiceWithHasher`: choose the bcrypt cost, e.g. a low one in tests
+
+### Internal
+
+- GitLab CI: formatting, lint, `go mod tidy`, tests against a Redis service
+- Go 1.26, dependencies updated
+- Tests use the Redis of `TEST_REDIS_URL` instead of testcontainers
+
+---
+
 ## [4.1.0] - 2026-02-19
 
 ### Added

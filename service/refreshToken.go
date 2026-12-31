@@ -52,7 +52,7 @@ type RefreshTokenService struct {
 // Returns an error if the database client is nil or if RefreshTokenTTL is not configured.
 //
 // Parameters:
-//   - ctx: Context for initialization (uses Background if nil)
+//   - ctx: Unused, kept for compatibility
 //   - db: Redis client for token storage
 //   - config: Configuration containing RefreshTokenTTL
 //
@@ -66,16 +66,12 @@ type RefreshTokenService struct {
 //	if err != nil {
 //	    log.Fatal(err)
 //	}
-func NewRefreshTokenService(ctx context.Context, db *redis.Client, config *lib.Config) (*RefreshTokenService, error) {
+func NewRefreshTokenService(_ context.Context, db *redis.Client, config *lib.Config) (*RefreshTokenService, error) {
 	if db == nil {
 		return nil, errors.New("db is nil")
 	}
 	if config.RefreshTokenTTL == nil {
 		return nil, errors.New("refresh token ttl is nil") // Should no go further
-	}
-
-	if ctx == nil {
-		ctx = context.Background()
 	}
 
 	service := &RefreshTokenService{db, config}
@@ -258,8 +254,7 @@ func (rts *RefreshTokenService) RevokeAllUserRefreshTokens(ctx context.Context, 
 	}
 
 	keys := rts.db.Scan(ctx, 0, fmt.Sprintf("%s:%s:*", redisStoreNameRefreshToken, userID), 0).Iterator()
-	for keys.Next(ctx) {
-		key := keys.Val()
+	for key := range keys.Vals(ctx) {
 		if err := rts.db.Del(ctx, key).Err(); err != nil {
 			return fmt.Errorf("failed to delete key %s : %w", key, err)
 		}
@@ -298,8 +293,7 @@ func (rts *RefreshTokenService) RevokeAllRefreshTokens(ctx context.Context) erro
 	}
 
 	keys := rts.db.Scan(ctx, 0, fmt.Sprintf("%s:*", redisStoreNameRefreshToken), 0).Iterator()
-	for keys.Next(ctx) {
-		key := keys.Val()
+	for key := range keys.Vals(ctx) {
 		if err := rts.db.Del(ctx, key).Err(); err != nil {
 			return fmt.Errorf("failed to delete key %s : %w", key, err)
 		}

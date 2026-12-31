@@ -8,8 +8,6 @@ import (
 
 	"github.com/bcetienne/tools-go-token/v4/lib"
 	"github.com/redis/go-redis/v9"
-	"github.com/testcontainers/testcontainers-go"
-	redisTC "github.com/testcontainers/testcontainers-go/modules/redis"
 )
 
 var (
@@ -20,44 +18,20 @@ var (
 	config *lib.Config
 )
 
+// TestMain connects to the Redis of TEST_REDIS_URL. There is no default: the
+// tests delete every token of that database.
 func TestMain(m *testing.M) {
-	ctx := context.Background()
-
-	// Start Redis container
-	redisContainer, err := redisTC.Run(ctx,
-		"redis:7-alpine",
-		redisTC.WithSnapshotting(10, 1),
-		redisTC.WithLogLevel(redisTC.LogLevelVerbose),
-	)
-	if err != nil {
-		log.Printf("failed to start Redis container: %s", err)
-		return
+	url := os.Getenv("TEST_REDIS_URL")
+	if url == "" {
+		log.Fatal("TEST_REDIS_URL is not set: give a disposable Redis, e.g. redis://localhost:6399/0")
 	}
-
-	defer func() {
-		if err = testcontainers.TerminateContainer(redisContainer); err != nil {
-			log.Printf("failed to terminate Redis container: %s", err)
-		}
-	}()
-
-	redisConnStr, err := redisContainer.ConnectionString(ctx)
+	opts, err := redis.ParseURL(url)
 	if err != nil {
-		log.Printf("failed to get Redis connection string: %s", err)
-		return
-	}
-
-	// Connect to Redis
-	opts, err := redis.ParseURL(redisConnStr)
-	if err != nil {
-		log.Fatalf("Cannot parse Redis URL: %s", err)
+		log.Fatalf("Cannot parse TEST_REDIS_URL: %s", err)
 	}
 
 	redisDB = redis.NewClient(opts)
-	defer redisDB.Close()
-
-	// Check Redis connection
-	err = redisDB.Ping(ctx).Err()
-	if err != nil {
+	if err := redisDB.Ping(context.Background()).Err(); err != nil {
 		log.Fatalf("Cannot ping Redis: %s", err)
 	}
 
@@ -71,9 +45,5 @@ func TestMain(m *testing.M) {
 		OTPTTL:           &otpTTL,
 	}
 
-	// Run tests
-	exitCode := m.Run()
-
-	// Exit with the tests exit code
-	os.Exit(exitCode)
+	os.Exit(m.Run())
 }
