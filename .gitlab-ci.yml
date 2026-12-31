@@ -1,6 +1,8 @@
-# Runs on merge requests, on main and on tags.
+# Runs on merge requests, on main and on tags. A scheduled pipeline only runs
+# vulncheck: a vulnerability is published without any change here.
 workflow:
   rules:
+    - if: $CI_PIPELINE_SOURCE == "schedule"
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
     - if: $CI_COMMIT_TAG
@@ -16,6 +18,10 @@ variables:
   GOPATH: $CI_PROJECT_DIR/.go
   GOCACHE: $CI_PROJECT_DIR/.cache/go-build
 
+.not-scheduled:
+  rules:
+    - if: $CI_PIPELINE_SOURCE != "schedule"
+
 .go-cache:
   cache:
     key:
@@ -26,14 +32,15 @@ variables:
       - .cache/go-build/
 
 tidy:
-  extends: .go-cache
+  extends: [.go-cache, .not-scheduled]
   stage: check
   script:
     - go mod tidy -diff
     - go mod verify
 
-# Formatting included (gofmt, see .golangci.yml).
+# Formatting (gofmt) and security rules (gosec) included, see .golangci.yml.
 lint:
+  extends: .not-scheduled
   stage: check
   image: golangci/golangci-lint:v2.15.0
   script:
@@ -41,15 +48,41 @@ lint:
     - golangci-lint run ./...
 
 test:
-  extends: .go-cache
+  extends: [.go-cache, .not-scheduled]
   stage: check
   services:
     - name: redis:7-alpine
       alias: redis
   variables:
     TEST_REDIS_URL: redis://redis:6379/0
+    # Lowest coverage accepted, in % of the statements.
+    COVERAGE_FLOOR: "98"
   script:
     - go build ./...
     - go test -race -covermode=atomic -coverpkg=./lib/...,./model/...,./service/...,./validation/... -coverprofile=coverage.out ./...
-    - go tool cover -func=coverage.out
+    - go tool cover -func=coverage.out | tee coverage.txt
+    - awk -v floor="$COVERAGE_FLOOR" '/^total:/ { found = 1; if ($3 + 0 < floor) { print "coverage under " floor "%"; exit 1 } } END { if (!found) exit 1 }' coverage.txt
   coverage: '/total:\s+\(statements\)\s+(\d+\.\d+)%/'
+
+# Known vulnerabilities of the dependencies and of the Go standard library that
+# this code calls. GOTOOLCHAIN=local: scan the Go of the image, no other.
+vulncheck:
+  extends: .go-cache
+  stage: check
+  variables:
+    GOTOOLCHAIN: local
+  script:
+    - go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 -test ./...
+
+# Secrets in the whole history. False positives go to .gitleaksignore.
+secrets:
+  extends: .not-scheduled
+  stage: check
+  image:
+    name: zricethezav/gitleaks:v8.30.1
+    entrypoint: [""]
+  variables:
+    GIT_DEPTH: 0
+  script:
+    - git config --global --add safe.directory "$CI_PROJECT_DIR"
+    - gitleaks git --redact --no-banner --verbose .

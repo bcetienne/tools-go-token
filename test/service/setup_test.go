@@ -2,6 +2,8 @@ package service
 
 import (
 	"context"
+	"crypto/rand"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -9,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/bcetienne/tools-go-token/v5/lib"
@@ -92,4 +95,62 @@ func TestMain(m *testing.M) {
 	}
 
 	os.Exit(m.Run())
+}
+
+// commandHook runs before each command, also in a pipeline. An error fails the
+// command.
+type commandHook func(cmd redis.Cmder) error
+
+func (h commandHook) DialHook(next redis.DialHook) redis.DialHook { return next }
+
+func (h commandHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		if err := h(cmd); err != nil {
+			cmd.SetErr(err)
+			return err
+		}
+		return next(ctx, cmd)
+	}
+}
+
+func (h commandHook) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return func(ctx context.Context, cmds []redis.Cmder) error {
+		for _, cmd := range cmds {
+			if err := h(cmd); err != nil {
+				cmd.SetErr(err)
+				return err
+			}
+		}
+		return next(ctx, cmds)
+	}
+}
+
+// hookedDB is redisDB with a hook: Redis failing in the middle of a call, or
+// another client acting between two commands.
+func hookedDB(t *testing.T, hook commandHook) *redis.Client {
+	t.Helper()
+	db := redis.NewClient(redisDB.Options())
+	db.AddHook(hook)
+	t.Cleanup(func() { _ = db.Close() })
+	return db
+}
+
+var errRedis = errors.New("redis is down")
+
+// failOn fails the commands of this name.
+func failOn(name string) commandHook {
+	return func(cmd redis.Cmder) error {
+		if cmd.Name() == name {
+			return errRedis
+		}
+		return nil
+	}
+}
+
+// breakRandom makes crypto/rand.Reader fail for the length of the test.
+func breakRandom(t *testing.T) {
+	t.Helper()
+	reader := rand.Reader
+	rand.Reader = iotest.ErrReader(errors.New("no entropy"))
+	t.Cleanup(func() { rand.Reader = reader })
 }
