@@ -17,6 +17,8 @@ func TestNoTokenWithoutRandom(t *testing.T) {
 	refresh, reset, otp := newRefreshService(t, nil), newResetService(t, nil), newOTPService(t, nil)
 	breakRandom(t)
 
+	require.Error(t, refresh.RevokeAllUserRefreshTokens(t.Context(), "1"))
+
 	token, err := refresh.CreateRefreshToken(t.Context(), "1")
 	require.Error(t, err)
 	assert.Empty(t, token)
@@ -43,8 +45,8 @@ func TestListRefreshTokensRevokedMeanwhile(t *testing.T) {
 
 	// The other token is revoked after the scan, before it is read.
 	db := hookedDB(t, func(cmd redis.Cmder) error {
-		if cmd.Name() == "get" && cmd.Args()[1] != "refresh:1:"+keptToken.ID {
-			return redisDB.Del(t.Context(), cmd.Args()[1].(string)).Err()
+		if cmd.Name() == "evalsha" && cmd.Args()[3] != "refresh:1:"+keptToken.ID {
+			return redisDB.Del(t.Context(), cmd.Args()[3].(string)).Err()
 		}
 		return nil
 	})
@@ -60,23 +62,29 @@ func TestRefreshTokenRedisFailsMidway(t *testing.T) {
 	s := newRefreshService(t, nil)
 	token := createRefresh(t, s, "1")
 
-	onGet, err := service.NewRefreshTokenService(hookedDB(t, failOn("get")), testConfig())
+	onRead, err := service.NewRefreshTokenService(hookedDB(t, failOn("evalsha")), testConfig())
 	require.NoError(t, err)
-	_, err = onGet.ListRefreshTokens(t.Context(), "1")
+	_, err = onRead.ListRefreshTokens(t.Context(), "1")
 	require.ErrorIs(t, err, errRedis)
 
-	// A revocation that fails is reported, without the name of the key.
-	onDel, err := service.NewRefreshTokenService(hookedDB(t, failOn("del")), testConfig())
-	require.NoError(t, err)
-	for _, revoke := range []func() error{
-		func() error { return onDel.RevokeAllUserRefreshTokens(t.Context(), "1") },
-		func() error { return onDel.RevokeAllRefreshTokens(t.Context()) },
-	} {
-		err := revoke()
-		require.ErrorIs(t, err, errRedis)
-		assert.NotContains(t, err.Error(), "refresh:1:")
+	// A revocation that fails is reported, without the name of the key. The
+	// tokens stay valid if it could not start, and are refused once it did.
+	for _, step := range []struct {
+		command string
+		valid   bool
+	}{{"set", true}, {"del", false}} {
+		failing, err := service.NewRefreshTokenService(hookedDB(t, failOn(step.command)), testConfig())
+		require.NoError(t, err)
+		for _, revoke := range []func() error{
+			func() error { return failing.RevokeAllUserRefreshTokens(t.Context(), "1") },
+			func() error { return failing.RevokeAllRefreshTokens(t.Context()) },
+		} {
+			err := revoke()
+			require.ErrorIs(t, err, errRedis)
+			assert.NotContains(t, err.Error(), "refresh:1:")
+			assertRefresh(t, s, "1", token, step.valid)
+		}
 	}
-	assertRefresh(t, s, "1", token, true)
 }
 
 type brokenHasher struct{ lib.PasswordHashInterface }

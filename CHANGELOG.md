@@ -5,6 +5,25 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [5.1.0] - 2026-12-31
+
+### Security
+
+- Revoking every refresh token (`RevokeAllUserRefreshTokens`, `RevokeAllRefreshTokens`) takes effect in one step. Before, a token being exchanged for a new one at the same moment could leave a valid token behind
+
+**To do in the application**, the new version alone is not enough:
+
+- Exchange a token with `ConsumeRefreshToken` then `ReplaceRefreshToken`, instead of `CreateRefreshToken`
+- When something is checked before a token is created, such as a password, read `RefreshGeneration` before it and create the token with `CreateRefreshTokenAt`
+
+### Added
+
+- `ReplaceRefreshToken`, `RefreshGeneration`, `CreateRefreshTokenAt`
+
+### Changed
+
+- A refresh token is a Redis hash instead of a string. The tokens of v5.0 stay valid. Going back to v5.0 signs out the users who signed in since the upgrade: v5.0 fails to read their tokens (`WRONGTYPE`)
+
 ## [5.0.0] - 2026-12-31
 
 ### Security
